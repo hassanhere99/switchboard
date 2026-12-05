@@ -1,3 +1,4 @@
+import uuid
 from datetime import timedelta
 from decimal import Decimal
 from typing import Literal
@@ -59,8 +60,24 @@ async def finish_run(
         await session.execute(
             update(Ticket).where(Ticket.id == run.ticket_id).values(status=ticket_status)
         )
+        if status == "failed":
+            await reject_pending_approvals(session, [run.id])
     await session.commit()
     return owned
+
+
+async def reject_pending_approvals(session: AsyncSession, run_ids: list[uuid.UUID]) -> None:
+    """A failed run never resumes, so approvals still open on it can no longer be acted on."""
+    await session.execute(
+        update(Approval)
+        .where(Approval.run_id.in_(run_ids), Approval.status == "pending")
+        .values(
+            status="rejected",
+            decision_reason="Run failed",
+            decided_by="system",
+            decided_at=func.now(),
+        )
+    )
 
 
 async def pause_run(
@@ -125,6 +142,7 @@ async def reap_stale_runs(session: AsyncSession, run_timeout_s: int, max_attempt
             .returning(Run.id, Run.ticket_id)
         )
     ).all()
+    await reject_pending_approvals(session, [run_id for run_id, _ in failed])
     requeued = await session.execute(
         update(Run)
         .where(stale, Run.attempts < max_attempts)

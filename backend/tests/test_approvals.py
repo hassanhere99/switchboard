@@ -1,11 +1,12 @@
 import uuid
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
 from langchain_core.messages import AIMessage
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from switchboard.agents.fake import FakeChatModel, scripted
@@ -21,7 +22,7 @@ from switchboard.models import (
     RunEvent,
     Ticket,
 )
-from switchboard.worker.queue import pause_run
+from switchboard.worker.queue import finish_run, pause_run
 
 WorkOnce = Callable[[], Awaitable[Run | None]]
 
@@ -29,6 +30,7 @@ MAYA = "maya.chen@brightlane.io"
 DANIEL = "daniel.okafor@okaforlogistics.com"
 SMALL_ORDER = "0d000000-0000-4000-8000-000000000001"  # 49.00, under the auto-refund limit
 LARGE_ORDER = "0d000000-0000-4000-8000-000000000003"  # 75.00, over it
+OLD_ORDER = "0d000000-0000-4000-8000-000000000002"  # 49.00, placed 35 days ago
 
 
 async def submit(client: AsyncClient, message: str, email: str = MAYA) -> tuple[str, str]:
@@ -347,7 +349,7 @@ async def test_decision_made_before_the_worker_parks_the_run_requeues_it(
     assert len(await refunds(session)) == 1
 
 
-DANIEL_ORDERS = ("0d000000-0000-4000-8000-000000000004", "0d000000-0000-4000-8000-000000000005")
+DANIEL_ORDERS = ("0d000000-0000-4000-8000-000000000004", "0d000000-0000-4000-8000-000000000006")
 
 
 async def two_refunds_in_one_message(
@@ -357,7 +359,7 @@ async def two_refunds_in_one_message(
         {
             "name": "issue_refund",
             "id": f"call-{n}",
-            "args": {"order_id": order, "amount_cents": 10000, "reason": "duplicate"},
+            "args": {"order_id": order, "amount_cents": 6000, "reason": "duplicate"},
         }
         for n, order in enumerate(DANIEL_ORDERS)
     ]
@@ -412,3 +414,62 @@ async def test_two_gated_calls_both_approved_make_two_refunds(
 
     assert await status_of(client, run_id) == "succeeded"
     assert sorted(str(r.order_id) for r in await refunds(session)) == sorted(DANIEL_ORDERS)
+
+
+async def test_failed_run_rejects_its_open_approvals_and_the_ticket_moves_on(
+    client: AsyncClient, session: AsyncSession, seeded: None, work_once: WorkOnce
+) -> None:
+    ticket_id, run_id = await submit(client, f"Please refund order {LARGE_ORDER}")
+    await work_once()
+    [approval] = await pending(client)
+
+    await session.execute(
+        Run.__table__.update().values(
+            status="running", locked_by="test-worker", locked_at=func.now()
+        )
+    )
+    await session.commit()
+    run = await session.get_one(Run, uuid.UUID(run_id))
+    await finish_run(session, run, "test-worker", "failed", (0, 0, Decimal(0)), "boom")
+
+    assert await pending(client) == []
+    [rejected] = (await client.get("/api/approvals", params={"status": "rejected"})).json()
+    assert (rejected["id"], rejected["decided_by"], rejected["decision_reason"]) == (
+        approval["id"],
+        "system",
+        "Run failed",
+    )
+    late = await client.post(
+        f"/api/approvals/{approval['id']}/decision", json={"approved": True, "reason": ""}
+    )
+    assert late.status_code == 409
+
+    reply = await client.post(
+        f"/api/tickets/{ticket_id}/messages", json={"content": f"Please refund order {SMALL_ORDER}"}
+    )
+    new_run_id = reply.json()["run"]["id"]
+    await work_once()
+
+    assert await status_of(client, new_run_id) == "succeeded"
+    assert "run.resumed" not in await event_types(session, new_run_id)
+    assert await pending(client) == []
+    [refund] = await refunds(session)
+    assert (str(refund.order_id), refund.amount_cents) == (SMALL_ORDER, 4900)
+    large = await session.get_one(Order, uuid.UUID(LARGE_ORDER))
+    assert large.refunded_cents == 0
+    detail = (await client.get(f"/api/tickets/{ticket_id}")).json()
+    assert "Refunded 49.00" in detail["messages"][-1]["content"]
+
+
+async def test_refund_outside_the_30_day_window_is_refused(
+    client: AsyncClient, session: AsyncSession, seeded: None, work_once: WorkOnce
+) -> None:
+    ticket_id, run_id = await submit(client, f"Please refund order {OLD_ORDER}")
+    await work_once()
+
+    assert await status_of(client, run_id) == "succeeded"
+    assert await refunds(session) == []
+    assert await pending(client) == []
+    reply = (await client.get(f"/api/tickets/{ticket_id}")).json()["messages"][-1]["content"]
+    assert "outside the refund window" in reply
+    assert "escalate" in reply
