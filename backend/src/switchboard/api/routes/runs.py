@@ -14,6 +14,8 @@ from switchboard.db import get_sessionmaker
 from switchboard.models import Run, RunEvent
 
 router = APIRouter(tags=["runs"])
+# Separate router so the app can authenticate it with the variant that accepts `?token=`.
+stream_router = APIRouter(tags=["runs"])
 
 POLL_INTERVAL_S = 0.5
 TERMINAL_EVENTS = {"run.completed", "run.failed"}
@@ -67,7 +69,7 @@ async def get_run(run_id: uuid.UUID, session: Session) -> RunOut:
     return RunOut.model_validate(run)
 
 
-@router.get("/runs/{run_id}/events")
+@stream_router.get("/runs/{run_id}/events")
 async def run_events(
     run_id: uuid.UUID,
     session: Session,

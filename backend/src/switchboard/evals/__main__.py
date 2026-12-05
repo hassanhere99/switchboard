@@ -93,7 +93,7 @@ async def converse(graph: Graph, case: Case, message: str, decision: str | None)
                     approval_id,
                     Decision(approved=decision == "approve", reason=f"Eval: {decision}"),
                     session,
-                    WORKER_ID,
+                    operator=WORKER_ID,
                 )
     return run_id
 

@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Out(BaseModel):
@@ -54,9 +54,9 @@ class TicketDetail(TicketOut):
 
 
 class TicketCreate(BaseModel):
-    customer_email: str
-    subject: str
-    message: str
+    customer_email: str = Field(max_length=320)
+    subject: str = Field(max_length=200)
+    message: str = Field(max_length=5000)
 
 
 class TicketCreated(BaseModel):
@@ -65,7 +65,7 @@ class TicketCreated(BaseModel):
 
 
 class MessageCreate(BaseModel):
-    content: str
+    content: str = Field(max_length=5000)
 
 
 class MessageCreated(BaseModel):
@@ -88,4 +88,4 @@ class ApprovalOut(Out):
 
 class Decision(BaseModel):
     approved: bool
-    reason: str = ""
+    reason: str = Field(default="", max_length=1000)

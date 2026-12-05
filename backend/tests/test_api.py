@@ -125,3 +125,21 @@ async def test_get_run_exposes_tokens_and_cost(
     run_id = (await new_ticket(client, email)).json()["run"]["id"]
     run = (await client.get(f"/api/runs/{run_id}")).json()
     assert (run["input_tokens"], run["output_tokens"], run["cost_usd"]) == (0, 0, 0)
+
+
+async def test_text_fields_have_length_limits(
+    client: AsyncClient, session: AsyncSession, seeded: None
+) -> None:
+    email = (await session.scalars(select(Customer.email).limit(1))).one()
+    assert (await new_ticket(client, email, subject="s" * 201)).status_code == 422
+    assert (await new_ticket(client, email, message="m" * 5001)).status_code == 422
+    at_limit = await new_ticket(client, email, subject="s" * 200, message="m" * 5000)
+    assert at_limit.status_code == 201
+
+    ticket_id = (await client.get("/api/tickets")).json()[0]["id"]
+    too_long = await client.post(f"/api/tickets/{ticket_id}/messages", json={"content": "m" * 5001})
+    assert too_long.status_code == 422
+    approval = await client.post(
+        f"/api/approvals/{uuid.uuid4()}/decision", json={"approved": True, "reason": "r" * 1001}
+    )
+    assert approval.status_code == 422
