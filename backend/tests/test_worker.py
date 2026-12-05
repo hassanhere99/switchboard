@@ -40,8 +40,10 @@ async def test_run_answers_from_the_knowledge_base(
     assert detail["latest_run"]["status"] == "succeeded"
     assert await event_types(session, run_id) == [
         "run.started",
+        "agent.routed",
         "tool.called",
         "tool.result",
+        "agent.routed",
         "message.created",
         "run.completed",
     ]

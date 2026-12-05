@@ -1,3 +1,4 @@
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -29,17 +30,84 @@ def scripted(*replies: AIMessage) -> Responder:
     return lambda messages, tools: next(remaining)
 
 
+BILLING_WORDS = ("refund", "charge", "invoice", "order", "payment", "billed", "billing")
+ACCOUNT_WORDS = ("email", "my account")
+UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def _question(messages: list[BaseMessage]) -> str:
+    return next(m.text for m in reversed(messages) if isinstance(m, HumanMessage))
+
+
+def _answers_since_question(messages: list[BaseMessage]) -> list[AIMessage]:
+    answers: list[AIMessage] = []
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            break
+        if isinstance(message, AIMessage) and message.text:
+            answers.append(message)
+    return answers[::-1]
+
+
+def _route(messages: list[BaseMessage]) -> AIMessage:
+    """Supervisor rule: one specialist per question, then respond."""
+    if _answers_since_question(messages):
+        return tool_call("Route", route="respond", reason="A specialist has answered.")
+    question = _question(messages).lower()
+    if any(word in question for word in ("human", "manager", "real person", "policy")):
+        route, reason = "knowledge", "Policy question or request for a person."
+    elif any(word in question for word in BILLING_WORDS):
+        route, reason = "billing", "Question about orders or payments."
+    elif any(word in question for word in ACCOUNT_WORDS):
+        route, reason = "account", "Request to change account details."
+    else:
+        route, reason = "knowledge", "General question."
+    return tool_call("Route", route=route, reason=reason)
+
+
+def _respond(messages: list[BaseMessage]) -> AIMessage:
+    """Customer reply: the specialist's answer, or a holding message when there is none."""
+    answers = _answers_since_question(messages)
+    if answers:
+        return AIMessage(answers[-1].text)
+    return AIMessage("Thanks for getting in touch. I will look into this.")
+
+
+def _after_tool(result: ToolMessage) -> AIMessage:
+    if result.name == "escalate_to_human":
+        return AIMessage("I have passed your ticket to a human agent who will follow up soon.")
+    if result.name == "search_kb":
+        return AIMessage(f"Here is what our documentation says:\n\n{result.text[:600]}")
+    if result.name == "list_orders":
+        return AIMessage(f"Here is what I found:\n\n{result.text}")
+    return AIMessage(result.text)
+
+
 def keyword_responder(messages: list[BaseMessage], tools: list[str]) -> AIMessage:
-    """Deterministic stand-in for a support agent: pick a tool from keywords, then summarise it."""
+    """Deterministic stand-in for the supervisor, the specialists and the final reply.
+
+    Which one it plays follows from the tools bound to the model: the `Route` schema for the
+    supervisor, none for the final reply, otherwise a specialist picking a tool from keywords.
+    """
+    if "Route" in tools:
+        return _route(messages)
+    if not tools:
+        return _respond(messages)
     last = messages[-1]
     if isinstance(last, ToolMessage):
-        if last.name == "escalate_to_human":
-            return AIMessage("I have passed your ticket to a human agent who will follow up soon.")
-        return AIMessage(f"Here is what our documentation says:\n\n{last.text[:600]}")
-    question = next(m.text for m in reversed(messages) if isinstance(m, HumanMessage))
-    wants_human = any(word in question.lower() for word in ("human", "manager", "real person"))
-    if wants_human and "escalate_to_human" in tools:
+        return _after_tool(last)
+    question = _question(messages)
+    if any(word in question.lower() for word in ("human", "manager", "real person")):
         return tool_call("escalate_to_human", reason=question)
+    if "list_orders" in tools:
+        order_id = UUID_PATTERN.search(question)
+        return tool_call("list_orders", **({"order_id": order_id.group()} if order_id else {}))
+    if "update_email" in tools:
+        email = EMAIL_PATTERN.search(question)
+        if email:
+            return tool_call("update_email", new_email=email.group())
+        return AIMessage("Which email address would you like on your account?")
     if "search_kb" in tools:
         return tool_call("search_kb", query=question)
     return AIMessage("Thanks for getting in touch. I will look into this.")
