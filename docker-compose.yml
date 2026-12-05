@@ -32,6 +32,7 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql+psycopg://switchboard:switchboard@postgres:5432/switchboard
+      ALLOW_NO_AUTH: ${ALLOW_NO_AUTH:-true}
     depends_on:
       migrate:
         condition: service_completed_successfully

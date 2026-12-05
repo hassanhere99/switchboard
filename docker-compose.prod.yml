@@ -1,0 +1,86 @@
+# Production override: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d (make prod-up).
+# Only Caddy publishes ports. The worker has no healthcheck: `restart` brings it back if it exits,
+# and the reaper requeues runs a dead worker left behind.
+x-database-url: &database-url
+  DATABASE_URL: postgresql+psycopg://switchboard:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/switchboard
+
+services:
+  postgres:
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  migrate:
+    environment:
+      <<: *database-url
+
+  api:
+    restart: unless-stopped
+    ports: !reset []
+    environment:
+      <<: *database-url
+      API_KEYS: ${API_KEYS:?set API_KEYS in .env}
+      ALLOW_NO_AUTH: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  worker:
+    restart: unless-stopped
+    environment:
+      <<: *database-url
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  web:
+    restart: unless-stopped
+    ports: !reset []
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+volumes:
+  caddy_data:
+  caddy_config:
