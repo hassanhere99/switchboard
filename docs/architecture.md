@@ -80,7 +80,7 @@ Status columns are `text` + CHECK constraint (not PG enums — easier migrations
 - `customer_memories(id, customer_id FK, content, embedding vector(EMBEDDING_DIM), source_run_id FK NULL, created_at)`; HNSW index.
 - LangGraph checkpoint tables: created by `AsyncPostgresSaver.setup()` at worker start (not Alembic).
 
-`EMBEDDING_DIM` = 1536 (OpenAI `text-embedding-3-small`; the fake embedder also emits 1536).
+`EMBEDDING_DIM` = 1536, defined once in `kb/embeddings.py` and imported by the models and the migration (OpenAI `text-embedding-3-small`; the fake embedder also emits 1536).
 
 ## Job queue (the `runs` table)
 
