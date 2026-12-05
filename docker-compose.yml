@@ -13,8 +13,9 @@ services:
       timeout: 3s
       retries: 10
 
-  api:
+  migrate:
     build: ./backend
+    command: ["alembic", "upgrade", "head"]
     env_file:
       - path: .env
         required: false
@@ -23,6 +24,17 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+
+  api:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://switchboard:switchboard@postgres:5432/switchboard
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "8000:8000"
 
