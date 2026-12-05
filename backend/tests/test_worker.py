@@ -2,6 +2,8 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 import pytest
+import structlog
+import structlog.testing
 from httpx import AsyncClient
 from langchain_core.messages import AIMessage, BaseMessage
 from sqlalchemy import select
@@ -9,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from switchboard.agents.fake import FakeChatModel, scripted, tool_call
 from switchboard.config import get_settings
+from switchboard.kb.embeddings import embed_texts
 from switchboard.models import Customer, Message, Run, RunEvent, Ticket
 
 WorkOnce = Callable[[], Awaitable[Run | None]]
@@ -193,3 +196,45 @@ async def test_retried_run_does_not_duplicate_the_reply(
     agent_messages = (await session.scalars(select(Message).where(Message.role == "agent"))).all()
     assert len(agent_messages) == 1
     assert (await session.get_one(Ticket, agent_messages[0].ticket_id)).status == "resolved"
+
+
+async def test_log_lines_inside_tools_carry_the_run_ids(
+    client: AsyncClient,
+    session: AsyncSession,
+    seeded: None,
+    work_once: WorkOnce,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict[str, object]] = []
+    real_embed = embed_texts
+
+    async def embed_spy(texts: list[str]) -> list[list[float]]:
+        seen.append(structlog.contextvars.get_contextvars())
+        return await real_embed(texts)
+
+    monkeypatch.setattr("switchboard.tools.kb.embed_texts", embed_spy)
+    ticket_id, run_id = await submit(client, session, "How do I export my data?")
+    await work_once()
+
+    assert seen[0] == {"run_id": run_id, "ticket_id": ticket_id, "attempt": 1}
+    assert structlog.contextvars.get_contextvars() == {}
+
+
+async def test_run_end_is_logged_once_with_duration_tokens_and_cost(
+    client: AsyncClient,
+    session: AsyncSession,
+    seeded: None,
+    work_once: WorkOnce,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await submit(client, session, "How do I export my data?")
+    # The module logger may already be bound to the configured processors.
+    monkeypatch.setattr("switchboard.worker.run.log", structlog.get_logger())
+    with structlog.testing.capture_logs() as logs:
+        await work_once()
+
+    [finished] = [entry for entry in logs if entry["event"] == "run finished"]
+    assert finished["status"] == "succeeded"
+    assert finished["duration_ms"] >= 0
+    assert finished["input_tokens"] > 0 and finished["output_tokens"] > 0
+    assert finished["cost_usd"] > 0

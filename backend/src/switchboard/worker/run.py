@@ -1,4 +1,5 @@
 import asyncio
+import time
 import uuid
 from typing import Any, Literal
 
@@ -74,8 +75,18 @@ async def build_resume(interrupts: list[Interrupt]) -> Command[Any] | None:
 
 
 async def process_run(graph: Graph, run: Run, worker_id: str) -> None:
-    """Execute one claimed run and record how it ended: finished, failed or parked on approvals."""
-    run_log = log.bind(run_id=str(run.id), ticket_id=str(run.ticket_id))
+    """Execute one claimed run and record how it ended: finished, failed or parked on approvals.
+
+    Every log line written meanwhile, tools included, carries the run's ids.
+    """
+    with structlog.contextvars.bound_contextvars(
+        run_id=str(run.id), ticket_id=str(run.ticket_id), attempt=run.attempts
+    ):
+        await _process_run(graph, run, worker_id)
+
+
+async def _process_run(graph: Graph, run: Run, worker_id: str) -> None:
+    started = time.monotonic()
     usage = UsageMetadataCallbackHandler()
     config: RunnableConfig = {
         "configurable": {"thread_id": str(run.ticket_id)},
@@ -110,12 +121,12 @@ async def process_run(graph: Graph, run: Run, worker_id: str) -> None:
         else:
             waiting = bool(interrupts)
     except Exception as exc:
-        run_log.exception("run failed")
+        log.exception("run failed")
         error = str(exc) or type(exc).__name__
     if waiting and not error:
         async with get_sessionmaker()() as session:
             parked = await pause_run(session, run, worker_id, run_usage(usage.usage_metadata))
-        run_log.info("run paused", status=parked)
+        log.info("run paused", status=parked)
         return
     status: Literal["succeeded", "failed"] = "failed" if error else "succeeded"
     if error:
@@ -126,4 +137,15 @@ async def process_run(graph: Graph, run: Run, worker_id: str) -> None:
         owned = await finish_run(
             session, run, worker_id, status, run_usage(usage.usage_metadata), error
         )
-    run_log.info("run finished", status=status, owned=owned)
+        # Tokens and cost are the run's totals over every pass; duration_ms is this pass only,
+        # because time spent waiting for an operator is not processing time.
+        totals = await session.get_one(Run, run.id, populate_existing=True)
+    log.info(
+        "run finished",
+        status=status,
+        owned=owned,
+        duration_ms=round((time.monotonic() - started) * 1000),
+        input_tokens=totals.input_tokens,
+        output_tokens=totals.output_tokens,
+        cost_usd=float(totals.cost_usd),
+    )

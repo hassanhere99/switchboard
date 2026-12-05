@@ -4,7 +4,7 @@ import { Link, useParams } from 'react-router'
 import { addMessage, getTicket, listCustomers } from '../api'
 import { StatusBadge } from '../components/StatusBadge'
 import { Timeline } from '../components/Timeline'
-import { formatTime, shortId } from '../format'
+import { formatRunStats, formatTime, shortId } from '../format'
 import { useRunEvents } from '../useRunEvents'
 
 const ACTIVE_RUN = new Set(['queued', 'running', 'awaiting_approval'])
@@ -93,6 +93,7 @@ export function TicketPage() {
             <h2>Run</h2>
             {run && <StatusBadge status={run.status} />}
           </div>
+          {run && <p className="muted run-stats">{formatRunStats(run)}</p>}
           {run?.error && <p className="error-text">{run.error}</p>}
           <Timeline events={events} />
         </aside>

@@ -151,3 +151,5 @@ tr:last-child td { border-bottom: none; }
 @media (max-width: 900px) {
   .split { grid-template-columns: minmax(0, 1fr); }
 }
+
+.run-stats { margin: -6px 0 8px; font-size: 12px; }
