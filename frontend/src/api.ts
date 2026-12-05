@@ -1,3 +1,5 @@
+import { getApiKey, rejectApiKey } from './auth'
+
 export type TicketStatus = 'open' | 'awaiting_approval' | 'escalated' | 'resolved' | 'failed'
 export type RunStatus = 'queued' | 'running' | 'awaiting_approval' | 'succeeded' | 'failed'
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
@@ -80,9 +82,14 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = init?.body ? { 'content-type': 'application/json' } : undefined
+  const key = getApiKey()
+  const headers = {
+    ...(init?.body ? { 'content-type': 'application/json' } : {}),
+    ...(key ? { authorization: `Bearer ${key}` } : {}),
+  }
   const response = await fetch(`/api${path}`, { ...init, headers })
   if (!response.ok) {
+    if (response.status === 401) rejectApiKey(key)
     let detail = response.statusText
     try {
       const body: unknown = await response.json()
@@ -120,4 +127,8 @@ export const listApprovals = (status?: ApprovalStatus) =>
 export const decideApproval = (id: string, decision: Decision) =>
   request<Approval>(`/approvals/${id}/decision`, post(decision))
 
-export const runEventsUrl = (runId: string) => `/api/runs/${runId}/events`
+// EventSource cannot set headers, so the stream takes the key as a query parameter.
+export const runEventsUrl = (runId: string) => {
+  const key = getApiKey()
+  return `/api/runs/${runId}/events${key ? `?token=${encodeURIComponent(key)}` : ''}`
+}
