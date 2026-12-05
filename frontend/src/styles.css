@@ -53,6 +53,8 @@ ol, dl { margin: 0; padding: 0; list-style: none; }
 }
 .topbar nav a:hover { text-decoration: none; color: var(--text); }
 .topbar nav a.active { color: var(--text); border-bottom-color: var(--accent); }
+.signout { margin-left: auto; }
+.key-prompt { max-width: 420px; margin: 80px auto 0; }
 .count {
   min-width: 18px;
   padding: 0 5px;

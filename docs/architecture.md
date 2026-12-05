@@ -26,6 +26,11 @@ This document is the source of truth. If code disagrees with it, fix one of them
 
 `api` and `worker` share one image. `api`/`worker` depend on `migrate` completing successfully.
 
+`docker-compose.prod.yml` (used with `make prod-up`, see `docs/deploy.md`) overrides the stack for a single VM: no published ports except a
+`caddy` service (`caddy:2-alpine`, TLS for `DOMAIN`, reverse proxy to `web:80`, `Caddyfile`), `restart: unless-stopped`, memory limits, healthchecks for
+`api` (`/api/healthz`) and `web`, and required `API_KEYS`, `POSTGRES_PASSWORD` and `DOMAIN`. The worker has no healthcheck: Compose restarts it when it
+exits and the reaper requeues the runs a dead worker held.
+
 ## Repository layout
 
 ```
@@ -37,7 +42,7 @@ backend/
     db.py              # async engine, session factory
     models.py          # SQLAlchemy ORM models
     events.py          # emit_event(run_id, type, payload)
-    api/               # app.py, deps.py, schemas.py, routes/*.py
+    api/               # app.py, deps.py (sessions, API key auth), schemas.py, routes/*.py
     worker/            # __main__.py (startup, loops), queue.py (claim/finish/reap), run.py (process_run)
     agents/            # llm.py, fake.py, state.py, graph.py, supervisor.py, specialists.py, prompts.py
     tools/             # billing.py, account.py, kb.py, policy.py, idempotency.py
@@ -49,8 +54,8 @@ backend/
   src/switchboard/evals/  # case schema + matching, runner (python -m switchboard.evals)
   evals/               # cases.yaml
 frontend/              # Vite + React + TS
-docker-compose.yml, .env.example, Makefile, .github/workflows/ci.yml
-docs/architecture.md
+docker-compose.yml, docker-compose.prod.yml, Caddyfile, .env.example, Makefile, .github/workflows/ci.yml
+docs/architecture.md, docs/deploy.md
 ```
 
 ## Tech choices (pin in lockfiles)
@@ -132,11 +137,26 @@ sends `id:` = event id and `data` = `{type, payload, created_at}` (no SSE `event
 | GET | `/runs/{id}` | run incl. tokens/cost |
 | GET | `/runs/{id}/events` | SSE |
 | GET | `/approvals` | `?status=pending` |
-| POST | `/approvals/{id}/decision` | `{approved: bool, reason: str}` → 200; 404 unknown, 409 if already decided. `decided_by` from the `X-Operator` header (default `operator`) until auth exists |
+| POST | `/approvals/{id}/decision` | `{approved: bool, reason: str}` → 200; 404 unknown, 409 if already decided. `decided_by` is the `X-Operator` header, else a label of the key used (see Auth) |
 | GET | `/customers` | list (for the demo UI's "new ticket" form) |
 
 Errors: `{"detail": "..."}` with correct status codes. Pydantic schemas in `api/schemas.py`, never return ORM objects.
-Auth (phase 9): `Authorization: Bearer <key>` checked against `API_KEYS` (comma-separated) on everything except health.
+
+### Auth and limits
+
+- Every route except `/healthz` and `/readyz` requires `Authorization: Bearer <key>`, checked with `hmac.compare_digest` against each key in `API_KEYS`
+  (comma-separated, so a new key can be added before the old one is removed). Missing or wrong key → 401 with `WWW-Authenticate: Bearer`.
+  The dependency is applied per router in `create_app`, so a route added to an included router is protected without further code.
+- `GET /runs/{id}/events` also accepts `?token=<key>`, because `EventSource` cannot set headers. No other route does. Because the key is in the URL there,
+  uvicorn runs with `--no-access-log` and nginx logs `$uri` (no query string). Do not add a proxy that logs full URLs for this route.
+- The app refuses to start (lifespan check) when `API_KEYS` is empty unless `ALLOW_NO_AUTH=true`; with that flag and no keys the API is open. Dev defaults
+  (`.env.example`, `docker-compose.yml`) allow it; the prod override forces it off and requires `API_KEYS`.
+- Approvals: `decided_by` is the `X-Operator` header when sent, else `key-<first 8 hex of sha256(key)>`, else `operator` when auth is off.
+- The frontend asks for a key when the API answers 401 and keeps it in `sessionStorage` (tab-scoped, "Sign out" clears it). It sends it as the bearer
+  header and as `?token=` on the event stream.
+- CORS: `CORS_ORIGINS` (comma-separated). Empty adds no CORS middleware; the console is served same-origin through nginx.
+- Input limits: ticket `subject` 200, ticket `message` and message `content` 5000, approval `reason` 1000 characters (422 beyond that); nginx
+  `client_max_body_size 64k`.
 
 ## LLMs
 
@@ -148,7 +168,7 @@ Auth (phase 9): `Authorization: Bearer <key>` checked against `API_KEYS` (comma-
   `with_structured_output`; deterministic, keyword rules over the last customer message
   (e.g. "refund" → billing route → `list_orders` then `issue_refund`). Tests can pass a scripted responder.
   The fake is a first-class dev/test mode, not a stub.
-- Timeouts and `max_retries` from settings.
+- `LLM_TIMEOUT_S` and `LLM_MAX_RETRIES` are passed to `init_chat_model` for every model, fallback included (tested for Anthropic and OpenAI).
 - Token usage is collected per run with `UsageMetadataCallbackHandler` (from `AIMessage.usage_metadata`, keyed by model name); cost from a small price table in `config.py` matched by model-name prefix (unknown models cost 0 and log a warning); added onto `runs`.
 
 Embeddings (`kb/embeddings.py`): `EMBEDDINGS_PROVIDER=openai|fake`. Fake = deterministic hashed bag-of-words (stopwords skipped) → 1536-d, L2-normalised (so similar text retrieves similar chunks in tests).
@@ -258,4 +278,4 @@ Tracing with LangSmith is optional and needs no code: langchain reads `LANGSMITH
 `DATABASE_URL`, `LLM_PROVIDER` (fake|real), `SUPERVISOR_MODEL`, `SPECIALIST_MODEL`, `MEMORY_MODEL`, `LLM_FALLBACK_MODEL`,
 `LLM_TIMEOUT_S`, `LLM_MAX_RETRIES`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `EMBEDDINGS_PROVIDER`,
 `AUTO_REFUND_LIMIT_CENTS`, `MAX_HOPS`, `WORKER_CONCURRENCY`, `WORKER_POLL_INTERVAL`, `RUN_TIMEOUT_S`, `MAX_ATTEMPTS`, `SHUTDOWN_GRACE_S`,
-`API_KEYS`, `CORS_ORIGINS`, `LOG_LEVEL`, `LOG_JSON`. Evals only: `EVAL_DATABASE_URL`.
+`API_KEYS`, `ALLOW_NO_AUTH`, `CORS_ORIGINS`, `LOG_LEVEL`, `LOG_JSON`. Evals only: `EVAL_DATABASE_URL`. Production compose only: `DOMAIN`, `POSTGRES_PASSWORD`.

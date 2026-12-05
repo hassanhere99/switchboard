@@ -30,9 +30,18 @@ class Settings(BaseSettings):
     shutdown_grace_s: int = 30
 
     api_keys: str = ""
+    allow_no_auth: bool = False
     cors_origins: str = ""
     log_level: str = "INFO"
     log_json: bool = Field(default=False)
+
+    @property
+    def api_key_list(self) -> list[str]:
+        return [key.strip() for key in self.api_keys.split(",") if key.strip()]
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
 
 @lru_cache

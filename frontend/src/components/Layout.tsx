@@ -1,6 +1,7 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { NavLink, Outlet } from 'react-router'
 import { listApprovals } from '../api'
+import { getApiKey, signOut } from '../auth'
 
 export function Layout() {
   const pending = useQuery({
@@ -9,6 +10,11 @@ export function Layout() {
     refetchInterval: 5000,
   })
   const count = pending.data?.length ?? 0
+  const queryClient = useQueryClient()
+  const leave = () => {
+    signOut()
+    queryClient.clear()
+  }
 
   return (
     <>
@@ -21,6 +27,11 @@ export function Layout() {
             {count > 0 && <span className="count" aria-label={`${count} pending`}>{count}</span>}
           </NavLink>
         </nav>
+        {getApiKey() && (
+          <button type="button" className="signout" onClick={leave}>
+            Sign out
+          </button>
+        )}
       </header>
       <main>
         <Outlet />

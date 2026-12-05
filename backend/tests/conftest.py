@@ -40,6 +40,8 @@ def use_test_database() -> Iterator[None]:
     """Code that opens its own sessions (tools, events, worker) must hit the test database."""
     patch = pytest.MonkeyPatch()
     patch.setenv("DATABASE_URL", TEST_DATABASE_URL)
+    patch.setenv("ALLOW_NO_AUTH", "true")
+    patch.delenv("API_KEYS", raising=False)
     caches = (get_settings, get_engine, get_sessionmaker)
     for cache in caches:
         cache.cache_clear()

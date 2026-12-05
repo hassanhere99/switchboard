@@ -21,6 +21,10 @@ Open the console at http://localhost:8080 to create tickets, follow runs and app
 pending actions (it proxies `/api` to the API). For frontend development run `npm run dev` in
 `frontend/` (port 5173, proxies `/api` to localhost:8000).
 
+The dev defaults run without authentication (`ALLOW_NO_AUTH=true`). To try auth, set `API_KEYS=<key>` in `.env`,
+restart, and send `-H 'Authorization: Bearer <key>'`; the console asks for the key. The API refuses to start with
+no keys unless `ALLOW_NO_AUTH=true`.
+
 The worker answers the ticket. Watch the run with `curl -N localhost:8000/api/runs/<run id>/events`
 and read the reply with `curl localhost:8000/api/tickets/<ticket id>`.
 
@@ -34,6 +38,7 @@ Requires [uv](https://docs.astral.sh/uv/), Node 22 for the frontend, and a local
 | `make up` / `make down` / `make logs` | run the compose stack |
 | `make migrate` / `make seed` | apply migrations / load demo customers, orders and knowledge base (idempotent) |
 | `make test` | backend tests (pytest via uv) and frontend tests (Vitest) |
+| `make prod-up` | start the production stack (see [docs/deploy.md](docs/deploy.md)) |
 | `make eval` / `make eval-live` | run the eval cases against the fake / real models (see below) |
 | `make lint` | ruff, ruff format check, mypy, ESLint and `tsc` for the frontend |
 | `make fmt`  | apply ruff fixes and formatting |
@@ -60,3 +65,7 @@ LANGSMITH_TRACING=true
 LANGSMITH_API_KEY=<key>
 LANGSMITH_PROJECT=switchboard
 ```
+
+## Deploying
+
+[docs/deploy.md](docs/deploy.md) covers a single-VM deployment with TLS (Caddy), API keys, backups and upgrades.

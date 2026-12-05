@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Header, HTTPException, Query
 from sqlalchemy import func, select, update
 
-from switchboard.api.deps import Session
+from switchboard.api.deps import Operator, Session
 from switchboard.api.schemas import ApprovalOut, Decision
 from switchboard.models import Approval, Run, RunEvent, Ticket
 
@@ -28,7 +28,8 @@ async def decide(
     approval_id: uuid.UUID,
     body: Decision,
     session: Session,
-    x_operator: Annotated[str, Header()] = "operator",
+    operator: Operator,
+    x_operator: Annotated[str | None, Header(max_length=100)] = None,
 ) -> ApprovalOut:
     """Record the decision once and, if it was the run's last open approval, requeue the run."""
     decided = await session.scalar(
@@ -37,7 +38,7 @@ async def decide(
         .values(
             status="approved" if body.approved else "rejected",
             decision_reason=body.reason,
-            decided_by=x_operator,
+            decided_by=x_operator or operator,
             decided_at=func.now(),
         )
         .returning(Approval)
