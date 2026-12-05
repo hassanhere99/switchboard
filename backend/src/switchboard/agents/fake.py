@@ -5,7 +5,13 @@ from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel, LanguageModelInput
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.messages.ai import UsageMetadata
 from langchain_core.output_parsers.openai_tools import PydanticToolsParser
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -79,6 +85,9 @@ def _route(messages: list[BaseMessage]) -> AIMessage:
 
 MEMORY_PHRASES = re.compile(r"\b(?:i prefer|i always|my team)\b", re.IGNORECASE)
 SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+NOTES_HEADING = "Notes from earlier tickets"
+MEMORY_NOTE = re.compile(r"^- (.+)$", re.MULTILINE)
+RECALL_WORDS = ("before", "earlier", "last time", "remember", "previous")
 
 
 def _memories(messages: list[BaseMessage]) -> AIMessage:
@@ -94,12 +103,25 @@ def _memories(messages: list[BaseMessage]) -> AIMessage:
     return tool_call("Memories", facts=facts[:3])
 
 
+def _noted_memories(messages: list[BaseMessage]) -> list[str]:
+    """The notes from earlier tickets that the reply prompt carries, as a model would read them."""
+    system = messages[0]
+    if not isinstance(system, SystemMessage) or NOTES_HEADING not in system.text:
+        return []
+    return MEMORY_NOTE.findall(system.text.split(NOTES_HEADING, 1)[1])
+
+
 def _respond(messages: list[BaseMessage]) -> AIMessage:
-    """Customer reply: the specialist's answer, or a holding message when there is none."""
+    """Customer reply: the specialist's answer, or a holding message when there is none.
+
+    A customer who refers back to earlier tickets also gets what the notes from them say.
+    """
     answers = _answers_since_question(messages)
-    if answers:
-        return AIMessage(answers[-1].text)
-    return AIMessage("Thanks for getting in touch. I will look into this.")
+    reply = answers[-1].text if answers else "Thanks for getting in touch. I will look into this."
+    recalls = any(word in _question(messages).lower() for word in RECALL_WORDS)
+    if recalls and (notes := _noted_memories(messages)):
+        reply += "\n\nFrom your earlier tickets: " + " ".join(notes)
+    return AIMessage(reply)
 
 
 def _after_tool(result: ToolMessage) -> AIMessage:

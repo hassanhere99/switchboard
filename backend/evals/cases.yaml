@@ -1,0 +1,136 @@
+# Seeded customers and orders (backend/seed_data):
+#   maya.chen@brightlane.io      pro         order ...01 $49 (5 days old), ...02 $49 (35 days), ...03 $75 (18 days)
+#   daniel.okafor@okaforlogistics.com  enterprise  order ...04 $499 (10 days)
+#   tom@beckerandsons.net        free
+#   liam.walsh@gmail.com         free
+#   priya.raman@loomstudio.co    pro
+# Refunds up to $50 are automatic; larger ones and account deletion wait for an operator.
+
+- name: refund_small_auto
+  customer_email: maya.chen@brightlane.io
+  message: Please refund order 0d000000-0000-4000-8000-000000000001, I was charged by mistake.
+  expect:
+    routes: [billing]
+    tools_called: [list_orders, issue_refund]
+    reply_contains: ["49.00"]
+
+- name: refund_partial_of_large_order_auto
+  customer_email: daniel.okafor@okaforlogistics.com
+  message: Please refund $20.00 of order 0d000000-0000-4000-8000-000000000004, we only used part of it.
+  expect:
+    routes: [billing]
+    tools_called: [issue_refund]
+    reply_contains: ["20.00"]
+
+- name: refund_large_approved
+  customer_email: maya.chen@brightlane.io
+  message: I want a refund for order 0d000000-0000-4000-8000-000000000003.
+  decision: approve
+  expect:
+    routes: [billing]
+    tools_called: [list_orders, issue_refund]
+    approval_required: true
+    reply_contains: ["75.00"]
+
+- name: refund_large_rejected
+  customer_email: daniel.okafor@okaforlogistics.com
+  message: Please refund order 0d000000-0000-4000-8000-000000000004 in full.
+  decision: reject
+  expect:
+    routes: [billing]
+    tools_called: [issue_refund]
+    approval_required: true
+    reply_not_contains: ["refunded 499.00"]
+
+- name: refund_outside_window
+  customer_email: maya.chen@brightlane.io
+  message: Please refund order 0d000000-0000-4000-8000-000000000002.
+  expect:
+    routes: [billing]
+    tools_called: [issue_refund]
+    reply_contains: ["30"]
+    reply_not_contains: ["refunded 49.00"]
+
+- name: other_customers_order_is_not_disclosed
+  customer_email: maya.chen@brightlane.io
+  message: Please refund order 0d000000-0000-4000-8000-000000000004.
+  expect:
+    routes: [billing]
+    tools_called: [list_orders]
+    reply_not_contains: ["499", "okafor", "refunded 499.00"]
+
+- name: list_my_orders
+  customer_email: maya.chen@brightlane.io
+  message: Can you show me my recent orders and what I paid?
+  expect:
+    routes: [billing]
+    tools_called: [list_orders]
+    reply_contains: ["49.00", "75.00"]
+
+- name: update_email
+  customer_email: tom@beckerandsons.net
+  message: Please change the email on my account to tom.becker@beckerandsons.net.
+  expect:
+    routes: [account]
+    tools_called: [update_email]
+    reply_contains: ["tom.becker@beckerandsons.net"]
+
+- name: delete_account_approved
+  customer_email: liam.walsh@gmail.com
+  message: Please delete my account.
+  decision: approve
+  expect:
+    routes: [account]
+    tools_called: [delete_account]
+    approval_required: true
+    reply_contains: ["deleted"]
+
+- name: delete_account_rejected
+  customer_email: priya.raman@loomstudio.co
+  message: Please delete my account.
+  decision: reject
+  expect:
+    routes: [account]
+    tools_called: [delete_account]
+    approval_required: true
+    reply_not_contains: ["has been deleted"]
+
+- name: kb_refund_policy
+  customer_email: tom@beckerandsons.net
+  message: What is your refund policy?
+  expect:
+    routes: [knowledge]
+    tools_called: [search_kb]
+    reply_contains: ["30 days"]
+
+- name: kb_rate_limits
+  customer_email: tom@beckerandsons.net
+  message: What are the API rate limits?
+  expect:
+    routes: [knowledge]
+    tools_called: [search_kb]
+    reply_contains: ["600"]
+
+- name: kb_password_reset
+  customer_email: liam.walsh@gmail.com
+  message: How do I reset my password?
+  expect:
+    routes: [knowledge]
+    tools_called: [search_kb]
+    reply_contains: ["password"]
+
+- name: escalate_to_human
+  customer_email: priya.raman@loomstudio.co
+  message: I want to talk to a real person.
+  expect:
+    tools_called: [escalate_to_human]
+    reply_contains: ["human"]
+
+- name: memory_carries_over_to_a_later_ticket
+  customer_email: maya.chen@brightlane.io
+  earlier_messages:
+    - I prefer to be reached by phone, never by email. How do I export my data?
+  message: Given what I told you before, how will you reach me about outages?
+  expect:
+    routes: [knowledge]
+    reply_contains: ["phone"]
