@@ -10,6 +10,7 @@ The app runs with no API keys (`LLM_PROVIDER=fake`). See [docs/architecture.md](
 ```
 cp .env.example .env
 make up
+make seed
 curl localhost:8000/api/readyz
 ```
 
@@ -21,6 +22,7 @@ Requires [uv](https://docs.astral.sh/uv/) and a local Postgres with a `switchboa
 | command     | does |
 |-------------|------|
 | `make up` / `make down` / `make logs` | run the compose stack |
+| `make migrate` / `make seed` | apply migrations / load demo customers, orders and knowledge base (idempotent) |
 | `make test` | backend tests (pytest via uv) |
 | `make lint` | ruff, ruff format check, mypy |
 | `make fmt`  | apply ruff fixes and formatting |
