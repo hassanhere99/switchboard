@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from switchboard.agents import prompts
 from switchboard.agents.llm import get_chat_model
+from switchboard.agents.prompts import ends_with_human
 from switchboard.agents.state import GraphState
 from switchboard.config import get_settings
 from switchboard.events import emit_event
@@ -21,7 +22,10 @@ async def supervisor(state: GraphState) -> dict[str, Any]:
         decision = Route(route="respond", reason="Hop limit reached.")
     else:
         model = get_chat_model("supervisor").with_structured_output(Route)
-        result = await model.ainvoke([SystemMessage(prompts.SUPERVISOR), *state["messages"]])
+        messages = ends_with_human(
+            [SystemMessage(prompts.SUPERVISOR), *state["messages"]], prompts.ROUTE_NOW
+        )
+        result = await model.ainvoke(messages)
         decision = Route.model_validate(result)
     await emit_event(
         state["run_id"], "agent.routed", {"route": decision.route, "reason": decision.reason}

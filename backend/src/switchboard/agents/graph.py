@@ -8,14 +8,20 @@ from sqlalchemy import select
 
 from switchboard.agents import prompts
 from switchboard.agents.llm import get_chat_model
+from switchboard.agents.prompts import ends_with_human
 from switchboard.agents.specialists import make_specialist
 from switchboard.agents.state import GraphState
 from switchboard.agents.supervisor import supervisor
 from switchboard.db import get_sessionmaker
 from switchboard.events import emit_event
 from switchboard.models import Customer, Message
-from switchboard.tools.account import escalate_to_human, get_customer_profile, update_email
-from switchboard.tools.billing import list_orders
+from switchboard.tools.account import (
+    delete_account,
+    escalate_to_human,
+    get_customer_profile,
+    update_email,
+)
+from switchboard.tools.billing import issue_refund, list_orders
 from switchboard.tools.kb import search_kb
 
 Graph = CompiledStateGraph[GraphState, None, GraphState, GraphState]
@@ -35,7 +41,8 @@ async def respond(state: GraphState) -> dict[str, Any]:
     Repeating the node on a retried run does not store a second message.
     """
     system = SystemMessage(f"{prompts.RESPOND}\n\nCustomer: {state['profile']}")
-    reply = await get_chat_model("specialist").ainvoke([system, *state["messages"]])
+    messages = ends_with_human([system, *state["messages"]], prompts.RESPOND_NOW)
+    reply = await get_chat_model("specialist").ainvoke(messages)
     async with get_sessionmaker()() as session:
         existing = await session.scalar(
             select(Message.id).where(Message.run_id == state["run_id"], Message.role == "agent")
@@ -63,10 +70,14 @@ def next_node(state: GraphState) -> str:
 def build_graph(checkpointer: BaseCheckpointSaver[Any]) -> Graph:
     specialists = {
         "billing": make_specialist(
-            "billing", prompts.BILLING, [list_orders, get_customer_profile, escalate_to_human]
+            "billing",
+            prompts.BILLING,
+            [list_orders, issue_refund, get_customer_profile, escalate_to_human],
         ),
         "account": make_specialist(
-            "account", prompts.ACCOUNT, [update_email, get_customer_profile, escalate_to_human]
+            "account",
+            prompts.ACCOUNT,
+            [update_email, delete_account, get_customer_profile, escalate_to_human],
         ),
         "knowledge": make_specialist(
             "knowledge", prompts.KNOWLEDGE, [search_kb, get_customer_profile, escalate_to_human]
