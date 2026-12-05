@@ -1,0 +1,39 @@
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: str = "postgresql+psycopg://switchboard:switchboard@localhost:5432/switchboard"
+
+    llm_provider: Literal["fake", "real"] = "fake"
+    supervisor_model: str = "anthropic:claude-haiku-5-5"
+    specialist_model: str = "anthropic:claude-sonnet-5-5"
+    memory_model: str = "anthropic:claude-haiku-5-5"
+    llm_fallback_model: str | None = None
+    llm_timeout_s: float = 60
+    llm_max_retries: int = 2
+    openai_api_key: str | None = None
+    anthropic_api_key: str | None = None
+    embeddings_provider: Literal["openai", "fake"] = "fake"
+
+    auto_refund_limit_cents: int = 5000
+    max_hops: int = 3
+    worker_concurrency: int = 4
+    worker_poll_interval: float = 1.0
+    run_timeout_s: int = 300
+    max_attempts: int = 3
+
+    api_keys: str = ""
+    cors_origins: str = ""
+    log_level: str = "INFO"
+    log_json: bool = Field(default=False)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

@@ -1,0 +1,213 @@
+# Switchboard — Architecture
+
+Multi-agent customer-support backend for a fictional SaaS ("Acme Cloud").
+A **supervisor** routes each ticket to a **specialist agent** (billing, account, knowledge).
+Agents use real tools against real tables. Risky actions **pause for human approval**
+and resume exactly once. Customers have **long-term memory** across tickets.
+
+This document is the source of truth. If code disagrees with it, fix one of them in the same PR.
+
+## Principles
+
+- Boring, few moving parts. Postgres is the only stateful service (data, job queue, vectors, LangGraph checkpoints).
+- Everything runs with `docker compose up`. The app runs with **no API keys** (`LLM_PROVIDER=fake`).
+- Side-effecting tools are idempotent. Resuming a graph re-executes the interrupted node; that must never double-refund.
+- Tests hit a real Postgres. No mocking the database.
+
+## Services (docker-compose.yml)
+
+| service  | image / build                      | role |
+|----------|------------------------------------|------|
+| postgres | `pgvector/pgvector:pg17`           | data, queue, vectors, checkpoints |
+| migrate  | backend image, `alembic upgrade head` then exits | schema |
+| api      | backend image, `uvicorn switchboard.api.app:app` | HTTP + SSE |
+| worker   | backend image, `python -m switchboard.worker`    | claims runs, executes graphs |
+| web      | frontend image (node build → nginx) | SPA; nginx proxies `/api/*` → `api:8000` |
+
+`api` and `worker` share one image. `api`/`worker` depend on `migrate` completing successfully.
+
+## Repository layout
+
+```
+backend/
+  pyproject.toml, uv.lock, Dockerfile, alembic.ini
+  migrations/
+  src/switchboard/
+    config.py          # pydantic-settings Settings, get_settings()
+    db.py              # async engine, session factory
+    models.py          # SQLAlchemy ORM models
+    events.py          # emit_event(run_id, type, payload)
+    api/               # app.py, deps.py, schemas.py, routes/*.py
+    worker/            # __main__.py (loop), queue.py (claim/requeue/reap)
+    agents/            # llm.py, fake.py, state.py, graph.py, supervisor.py, specialists.py, prompts.py
+    tools/             # billing.py, account.py, kb.py, policy.py, idempotency.py
+    memory/            # extract.py, retrieve.py
+    kb/                # embeddings.py, ingest.py
+    seed.py            # python -m switchboard.seed
+  seed_data/           # customers.json, orders.json, kb/*.md
+  tests/
+  evals/               # cases.yaml (phase 8)
+frontend/              # Vite + React + TS
+docker-compose.yml, .env.example, Makefile, .github/workflows/ci.yml
+docs/architecture.md
+```
+
+## Tech choices (pin in lockfiles)
+
+Python 3.12, uv, FastAPI, SQLAlchemy 2 (async) + psycopg 3, Alembic, pydantic-settings,
+langgraph 1.x + langgraph-checkpoint-postgres (`AsyncPostgresSaver`), langchain 1.x
+(`init_chat_model`), langchain-openai, langchain-anthropic, pgvector (python), structlog,
+sse-starlette, pytest + pytest-asyncio + httpx. Ruff (lint+format), mypy (strict on `src/`).
+Frontend: Vite, React 19, TypeScript strict, react-router, TanStack Query, plain CSS. Vitest.
+
+## Data model
+
+All ids are UUID (`gen_random_uuid()`) except `run_events.id` (bigserial). Timestamps are `timestamptz`.
+Status columns are `text` + CHECK constraint (not PG enums — easier migrations).
+
+- `customers(id, email UNIQUE, name, plan ['free','pro','enterprise'], created_at)`
+- `orders(id, customer_id FK, amount_cents int, refunded_cents int default 0, currency, status ['paid','refunded','partially_refunded'], created_at)`
+- `refunds(id, order_id FK, amount_cents, reason, idempotency_key UNIQUE, created_at)`
+- `tickets(id, customer_id FK, subject, status ['open','awaiting_approval','escalated','resolved','failed'], created_at, updated_at)`
+- `messages(id, ticket_id FK, role ['customer','agent','system'], content, run_id FK NULL, created_at)`
+- `runs(id, ticket_id FK, status ['queued','running','awaiting_approval','succeeded','failed'], attempts int, locked_by text NULL, locked_at NULL, error text NULL, input_tokens int, output_tokens int, cost_usd numeric(10,6), created_at, started_at, finished_at)`
+  - partial UNIQUE index on `(ticket_id) WHERE status IN ('queued','running','awaiting_approval')` → one active run per ticket.
+  - index on `(status, created_at)`.
+- `run_events(id bigserial, run_id FK, type text, payload jsonb, created_at)`; index `(run_id, id)`.
+- `approvals(id, run_id FK, ticket_id FK, tool_call_id text, action text, payload jsonb, status ['pending','approved','rejected'], decision_reason, decided_by, decided_at, created_at)`; UNIQUE `(run_id, tool_call_id)`.
+- `tool_executions(idempotency_key text PK, tool text, args jsonb, result jsonb, created_at)`
+- `kb_chunks(id, doc_slug, title, chunk_index, content, embedding vector(EMBEDDING_DIM))`; UNIQUE `(doc_slug, chunk_index)`; HNSW index `vector_cosine_ops`.
+- `customer_memories(id, customer_id FK, content, embedding vector(EMBEDDING_DIM), source_run_id FK NULL, created_at)`; HNSW index.
+- LangGraph checkpoint tables: created by `AsyncPostgresSaver.setup()` at worker start (not Alembic).
+
+`EMBEDDING_DIM` = 1536 (OpenAI `text-embedding-3-small`; the fake embedder also emits 1536).
+
+## Job queue (the `runs` table)
+
+A **run** = one processing pass of a ticket by the graph. LangGraph `thread_id = str(ticket_id)`,
+so a ticket's conversation state persists across runs.
+
+Claim (worker), one statement:
+```sql
+UPDATE runs SET status='running', locked_by=:worker, locked_at=now(),
+       attempts=attempts+1, started_at=coalesce(started_at, now())
+WHERE id = (SELECT id FROM runs WHERE status='queued'
+            ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+RETURNING *;
+```
+- Idle → sleep `WORKER_POLL_INTERVAL` (default 1s). Concurrency: `WORKER_CONCURRENCY` asyncio tasks (default 4).
+- Reaper (every 30s): `running` with `locked_at < now() - RUN_TIMEOUT` → back to `queued` if `attempts < MAX_ATTEMPTS` (3) else `failed`.
+- Graph raised → `failed`, `error` set, ticket `failed`, event `run.failed`.
+- Graph interrupted → run `awaiting_approval`, ticket `awaiting_approval`.
+- Graph finished → run `succeeded`, ticket `resolved` (or `escalated` if the escalate tool ran).
+- Approval decision → run back to `queued`; worker sees a decided approval for this run and resumes with `Command(resume=...)`.
+- SIGTERM: stop claiming, finish in-flight runs (bounded by `SHUTDOWN_GRACE`), exit.
+
+## Events
+
+`emit_event(run_id, type, payload)` inserts into `run_events` in its own short transaction.
+Types: `run.started`, `run.resumed`, `agent.routed {route, reason}`, `tool.called {tool, args, tool_call_id}`,
+`tool.result {tool, tool_call_id, ok, summary}`, `approval.requested {approval_id, action, payload}`,
+`approval.decided {approval_id, approved, reason}`, `message.created {message_id, role}`,
+`run.completed {status}`, `run.failed {error}`.
+
+SSE endpoint polls `run_events WHERE run_id=? AND id > last_id` every 500ms, honours `Last-Event-ID`,
+sends `id:` = event id, closes after a terminal event (`run.completed`/`run.failed`) or when the run is
+`awaiting_approval` (client reconnects after decision). No LISTEN/NOTIFY, no Redis.
+
+## HTTP API (prefix `/api`)
+
+| method | path | notes |
+|---|---|---|
+| GET | `/healthz` | liveness, no DB |
+| GET | `/readyz` | `SELECT 1` |
+| POST | `/tickets` | `{customer_email, subject, message}` → 201 `{ticket, run}`; 404 unknown customer |
+| GET | `/tickets` | `?status=&limit=50&before=<created_at cursor>` |
+| GET | `/tickets/{id}` | ticket + messages + latest run |
+| POST | `/tickets/{id}/messages` | `{content}` → 201 `{message, run}`; 409 if active run |
+| GET | `/runs/{id}` | run incl. tokens/cost |
+| GET | `/runs/{id}/events` | SSE |
+| GET | `/approvals` | `?status=pending` |
+| POST | `/approvals/{id}/decision` | `{approved: bool, reason: str}` → 200; 409 if already decided |
+| GET | `/customers` | list (for the demo UI's "new ticket" form) |
+
+Errors: `{"detail": "..."}` with correct status codes. Pydantic schemas in `api/schemas.py`, never return ORM objects.
+Auth (phase 9): `Authorization: Bearer <key>` checked against `API_KEYS` (comma-separated) on everything except health.
+
+## LLMs
+
+`agents/llm.py`:
+- `get_chat_model(role)` where role ∈ `supervisor|specialist|memory`. Model string per role from settings,
+  format `provider:model` (e.g. `anthropic:claude-haiku-5-5` for supervisor/memory, `anthropic:claude-sonnet-5-5` for specialists, an `openai:` model as fallback) via `init_chat_model`.
+- `LLM_FALLBACK_MODEL` optional → `.with_fallbacks([...])`.
+- `LLM_PROVIDER=fake` → `agents/fake.py` `FakeChatModel(BaseChatModel)`: supports `bind_tools` and
+  `with_structured_output`; deterministic, keyword rules over the last customer message
+  (e.g. "refund" → billing route → `list_orders` then `issue_refund`). Tests can pass a scripted responder.
+  The fake is a first-class dev/test mode, not a stub.
+- Timeouts and `max_retries` from settings.
+- Token usage read from `AIMessage.usage_metadata`; cost from a small price table in config; summed onto `runs`.
+
+Embeddings (`kb/embeddings.py`): `EMBEDDINGS_PROVIDER=openai|fake`. Fake = deterministic hashed bag-of-words → 1536-d, L2-normalised (so similar text retrieves similar chunks in tests).
+
+## Graph (`agents/graph.py`)
+
+State (`agents/state.py`, TypedDict): `messages` (add_messages), `ticket_id`, `customer_id`, `run_id`,
+`memories: list[str]`, `route: str | None`, `hops: int`, `escalated: bool`.
+
+```
+START → load_context → supervisor ─┬─ billing   ─┐
+                                    ├─ account   ─┼→ supervisor (max MAX_HOPS=3) 
+                                    ├─ knowledge ─┘
+                                    └─ respond → extract_memories → END
+```
+- `load_context`: customer profile + top-5 memories by similarity to the latest customer message (phase 6; empty before).
+- `supervisor`: `with_structured_output(Route{route: Literal['billing','account','knowledge','respond'], reason})`. Emits `agent.routed`. Forces `respond` when `hops >= MAX_HOPS`.
+- Specialists: each is a small ReAct loop (model.bind_tools ↔ ToolNode) compiled as a subgraph with its own tool set and system prompt. Max 6 tool iterations.
+- `respond`: writes the final customer-facing reply into `messages` table (role `agent`) and emits `message.created`.
+- `extract_memories` (phase 6).
+- Checkpointer: `AsyncPostgresSaver`, `thread_id=str(ticket_id)`.
+
+Tools get `run_id`, `customer_id`, `tool_call_id` via `InjectedState` / `InjectedToolCallId` — never from the LLM. A customer can only touch their own orders.
+
+| tool | agent | side effect | approval |
+|---|---|---|---|
+| `get_customer_profile` | all | no | no |
+| `list_orders` | billing | no | no |
+| `issue_refund(order_id, amount_cents, reason)` | billing | yes | if `amount_cents > AUTO_REFUND_LIMIT_CENTS` (5000) |
+| `update_email(new_email)` | account | yes | no |
+| `delete_account(reason)` | account | yes | always |
+| `search_kb(query)` | knowledge | no | no |
+| `escalate_to_human(reason)` | all | sets ticket `escalated` | no |
+
+## Human approval + idempotency (`tools/policy.py`, `tools/idempotency.py`)
+
+Inside a side-effecting tool, in this order:
+1. Validate (ownership, amount ≤ refundable). Invalid → return an error string to the LLM (not an exception).
+2. If policy requires approval: upsert `approvals` row keyed `(run_id, tool_call_id)` (ON CONFLICT DO NOTHING),
+   emit `approval.requested` (only when newly inserted), then `decision = interrupt({"approval_id": ...})`.
+   On resume `decision = {"approved": bool, "reason": str}`. Rejected → return "Rejected by operator: …".
+3. Execute through `run_idempotent(key=f"{run_id}:{tool_call_id}", tool, args, fn)`: in one transaction,
+   `SELECT ... FOR UPDATE` on `tool_executions`; if present return stored result; else perform the effect
+   and insert the row. Effect + record commit atomically.
+
+`tool_call_id` is stable across resume because the AIMessage containing it is checkpointed.
+Test this explicitly: approve → resume → kill/resume again → exactly one `refunds` row.
+
+## Memory (phase 6)
+
+After `respond`, `extract_memories` asks the `memory` model for ≤3 durable facts about the customer
+(preferences, plan context, recurring issues — not one-off ticket details). Skip if cosine similarity
+> 0.9 to an existing memory. Stored with embedding + `source_run_id`.
+
+## Evals (phase 8)
+
+`backend/evals/cases.yaml`: ~15 cases `{name, customer_email, message, expect: {route, tools_called, approval_required, reply_contains, reply_not_contains}}`.
+`python -m switchboard.evals [--live]` runs the graph in-process on a freshly seeded DB, prints a table, writes `evals/report.json`,
+exits 1 if pass rate < `--min-pass` (default 1.0 for fake, 0.8 for live). CI runs fake mode. `make eval-live` uses real keys.
+
+## Config (env, see `.env.example`)
+
+`DATABASE_URL`, `LLM_PROVIDER` (fake|real), `SUPERVISOR_MODEL`, `SPECIALIST_MODEL`, `MEMORY_MODEL`, `LLM_FALLBACK_MODEL`,
+`LLM_TIMEOUT_S`, `LLM_MAX_RETRIES`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `EMBEDDINGS_PROVIDER`,
+`AUTO_REFUND_LIMIT_CENTS`, `MAX_HOPS`, `WORKER_CONCURRENCY`, `WORKER_POLL_INTERVAL`, `RUN_TIMEOUT_S`, `MAX_ATTEMPTS`,
+`API_KEYS`, `CORS_ORIGINS`, `LOG_LEVEL`, `LOG_JSON`.
