@@ -1,7 +1,7 @@
 TEST_DATABASE_URL ?= postgresql+psycopg://switchboard:switchboard@localhost:5432/switchboard_test
 export TEST_DATABASE_URL
 
-.PHONY: up down logs migrate seed test lint fmt
+.PHONY: up down logs migrate seed test eval eval-live lint fmt
 
 up:
 	docker compose up --build -d
@@ -21,6 +21,12 @@ seed:
 test:
 	cd backend && uv run pytest
 	cd frontend && npm test
+
+eval:
+	cd backend && uv run python -m switchboard.evals
+
+eval-live:
+	cd backend && uv run python -m switchboard.evals --live
 
 lint:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy

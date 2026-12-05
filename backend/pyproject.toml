@@ -20,6 +20,7 @@ dependencies = [
     "langchain-anthropic>=1.9.0",
     "psycopg-pool>=3.3.3",
     "sse-starlette>=3.7.1",
+    "pyyaml>=6.0.4",
 ]
 
 [dependency-groups]
@@ -29,6 +30,7 @@ dev = [
     "httpx",
     "ruff",
     "mypy",
+    "types-pyyaml>=6.0.12.20261122",
 ]
 
 [build-system]
