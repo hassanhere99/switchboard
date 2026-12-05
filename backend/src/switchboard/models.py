@@ -64,6 +64,7 @@ class Customer(Base):
     name: Mapped[str]
     plan: Mapped[str]
     created_at: Mapped[CreatedAt]
+    deleted_at: Mapped[datetime | None]
 
 
 class Order(Base):
