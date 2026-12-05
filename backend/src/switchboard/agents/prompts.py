@@ -54,3 +54,22 @@ def ends_with_human(messages: list[BaseMessage], instruction: str) -> list[BaseM
     if isinstance(messages[-1], HumanMessage):
         return messages
     return [*messages, HumanMessage(instruction, additional_kwargs={TRANSIENT: True})]
+
+
+MEMORY = """\
+You maintain long-term notes about an Acme Cloud support customer. From the conversation below, \
+extract at most 3 durable facts about the customer that will help support them in future tickets: \
+stated preferences (communication, billing, language), their team or plan context, and recurring \
+problems. Write each as one short, self-contained sentence about the customer.
+Do not record one-off ticket details (a single order, refund or outage), anything the agent said, \
+or anything the customer did not state. Never record secrets or personal data: no passwords, API \
+keys, tokens, card or bank numbers, addresses, phone numbers or email addresses. If nothing is \
+worth remembering, return an empty list."""
+
+
+def customer_section(profile: str, memories: list[str]) -> str:
+    """Customer facts for a system prompt: the profile and what earlier tickets taught us."""
+    if not memories:
+        return f"Customer: {profile}"
+    notes = "\n".join(f"- {m}" for m in memories)
+    return f"Customer: {profile}\n\nNotes from earlier tickets (may be out of date):\n{notes}"

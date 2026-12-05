@@ -11,5 +11,6 @@ class GraphState(TypedDict):
     customer_id: uuid.UUID
     run_id: uuid.UUID
     profile: str
+    memories: list[str]
     route: str | None
     hops: int

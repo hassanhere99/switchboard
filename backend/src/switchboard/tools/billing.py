@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 from langchain_core.tools import InjectedToolCallId, tool
@@ -12,6 +13,7 @@ from switchboard.tools.idempotency import recorded_result, run_idempotent
 from switchboard.tools.policy import await_approval
 
 MAX_ORDERS = 20
+REFUND_WINDOW = timedelta(days=30)
 
 
 @tool
@@ -45,6 +47,13 @@ async def list_orders(
 def _refund_problem(order: Order | None, amount_cents: int) -> str | None:
     if order is None:
         return "No such order for this customer."
+    if datetime.now(UTC) - order.created_at > REFUND_WINDOW:
+        return (
+            f"Order {order.id} was placed {order.created_at:%Y-%m-%d}, more than "
+            f"{REFUND_WINDOW.days} days ago, so it is outside the refund window. Refunds are only "
+            "possible within 30 days of the charge, except for charges made in error. A human "
+            "agent can review it: offer to escalate."
+        )
     refundable = order.amount_cents - order.refunded_cents
     if amount_cents > refundable:
         return (

@@ -77,6 +77,23 @@ def _route(messages: list[BaseMessage]) -> AIMessage:
     return tool_call("Route", route=route, reason=reason)
 
 
+MEMORY_PHRASES = re.compile(r"\b(?:i prefer|i always|my team)\b", re.IGNORECASE)
+SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+def _memories(messages: list[BaseMessage]) -> AIMessage:
+    """Memory rule: the customer's sentences that state a preference or mention their team."""
+    transcript = messages[-1].text
+    facts = [
+        sentence
+        for line in transcript.splitlines()
+        if line.startswith("Customer: ")
+        for sentence in SENTENCE_SPLIT.split(line.removeprefix("Customer: "))
+        if MEMORY_PHRASES.search(sentence)
+    ]
+    return tool_call("Memories", facts=facts[:3])
+
+
 def _respond(messages: list[BaseMessage]) -> AIMessage:
     """Customer reply: the specialist's answer, or a holding message when there is none."""
     answers = _answers_since_question(messages)
@@ -118,6 +135,8 @@ def keyword_responder(messages: list[BaseMessage], tools: list[str]) -> AIMessag
     """
     if "Route" in tools:
         return _route(messages)
+    if "Memories" in tools:
+        return _memories(messages)
     if not tools:
         return _respond(messages)
     last = messages[-1]

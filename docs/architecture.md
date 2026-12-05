@@ -97,7 +97,7 @@ RETURNING *;
 ```
 - Idle → sleep `WORKER_POLL_INTERVAL` (default 1s). Concurrency: `WORKER_CONCURRENCY` asyncio tasks (default 4).
 - Reaper (every 30s): `running` with `locked_at < now() - RUN_TIMEOUT` → back to `queued` if `attempts < MAX_ATTEMPTS` (3) else `failed`.
-- Graph raised → `failed`, `error` set, ticket `failed`, event `run.failed`.
+- Graph raised → `failed`, `error` set, ticket `failed`, event `run.failed`. Approvals still `pending` on a failed run (also when the reaper fails it) become `rejected` by `system` with reason "Run failed". A later message starts a fresh run; LangGraph drops the interrupted step and does not resume it.
 - Graph interrupted (checked on the graph state after every invocation) → run `awaiting_approval`, ticket `awaiting_approval`, `attempts` reset to 0. Fenced like finishing a run. If no approval of the run is pending any more by then (an operator was faster than the worker), the run goes straight back to `queued`.
 - Graph finished → run `succeeded`, ticket `resolved` (or `escalated` if the escalate tool ran).
 - Approval decision → in the same transaction, once the run has no pending approval left (the run row is locked to order concurrent decisions), the run goes back to `queued` and the ticket to `open`. A worker that claims it finds the interrupt in the checkpoint and resumes with `Command(resume={"approved", "reason"})` (a map of interrupt id → decision when the graph has several), emitting `run.resumed` instead of `run.started`. A claimed run whose interrupt still has an undecided approval is parked again without invoking the graph.
@@ -187,7 +187,7 @@ Tools get `run_id`, `customer_id`, `tool_call_id` via `InjectedState` / `Injecte
 ## Human approval + idempotency (`tools/policy.py`, `tools/idempotency.py`)
 
 Inside a side-effecting tool, in this order:
-1. Validate (ownership, amount ≤ refundable). Invalid → return an error string to the LLM (not an exception).
+1. Validate (ownership, order placed ≤ 30 days ago, amount ≤ refundable). Invalid → return an error string to the LLM (not an exception).
 2. If policy requires approval: upsert `approvals` row keyed `(run_id, tool_call_id)` (ON CONFLICT DO NOTHING),
    emit `approval.requested` (only when newly inserted), then `decision = interrupt({"approval_id": ...})`.
    On resume `decision = {"approved": bool, "reason": str}`. Rejected → return "Rejected by operator: …".
@@ -214,9 +214,18 @@ and refunds stay for audit. Deleted customers are hidden from `GET /customers` a
 
 ## Memory (phase 6)
 
-After `respond`, `extract_memories` asks the `memory` model for ≤3 durable facts about the customer
-(preferences, plan context, recurring issues — not one-off ticket details). Skip if cosine similarity
-> 0.9 to an existing memory. Stored with embedding + `source_run_id`.
+`load_context` embeds the customer's latest message and loads the top 5 closest `customer_memories` of that customer only
+(`WHERE customer_id = ...`). They go into the system prompt of the specialists and `respond` as a "Notes from earlier tickets"
+section; they are state, never conversation messages.
+
+After `respond`, `extract_memories` sends this run's exchange to the `memory` model (`with_structured_output`) for at most 3 durable
+facts (preferences, team/plan context, recurring issues; not one-off ticket details). The prompt forbids secrets and personal data
+and a regex drops facts that contain card/phone-like digit runs, email addresses, passwords or API keys. A fact is skipped when its
+cosine similarity to an existing memory of the customer is > 0.9 (`<=>` distance < 0.1). Otherwise it is stored with its
+embedding and `source_run_id`. A run that already stored memories stores none on a replay.
+
+Extraction failures are logged and never fail the run. The insert holds a share lock on the customer row and checks `deleted_at`, so
+a deleted customer gets no memories, including when `delete_account` ran earlier in the same run.
 
 ## Evals (phase 8)
 
