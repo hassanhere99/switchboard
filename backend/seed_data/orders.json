@@ -1,0 +1,17 @@
+[
+  {"id": "0d000000-0000-4000-8000-000000000001", "customer": "maya.chen@brightlane.io", "amount_cents": 4900, "days_ago": 5},
+  {"id": "0d000000-0000-4000-8000-000000000002", "customer": "maya.chen@brightlane.io", "amount_cents": 4900, "days_ago": 35},
+  {"id": "0d000000-0000-4000-8000-000000000003", "customer": "maya.chen@brightlane.io", "amount_cents": 7500, "days_ago": 18},
+  {"id": "0d000000-0000-4000-8000-000000000004", "customer": "daniel.okafor@okaforlogistics.com", "amount_cents": 49900, "days_ago": 10},
+  {"id": "0d000000-0000-4000-8000-000000000005", "customer": "daniel.okafor@okaforlogistics.com", "amount_cents": 49900, "days_ago": 40},
+  {"id": "0d000000-0000-4000-8000-000000000006", "customer": "daniel.okafor@okaforlogistics.com", "amount_cents": 9900, "days_ago": 6, "refunds": [{"amount_cents": 3000, "reason": "Support add-on billed for a seat that was removed before renewal"}]},
+  {"id": "0d000000-0000-4000-8000-000000000007", "customer": "priya.raman@loomstudio.co", "amount_cents": 4900, "days_ago": 8},
+  {"id": "0d000000-0000-4000-8000-000000000008", "customer": "priya.raman@loomstudio.co", "amount_cents": 49000, "days_ago": 90},
+  {"id": "0d000000-0000-4000-8000-000000000009", "customer": "priya.raman@loomstudio.co", "amount_cents": 4900, "days_ago": 38, "refunds": [{"amount_cents": 4900, "reason": "Duplicate charge on the same workspace"}]},
+  {"id": "0d000000-0000-4000-8000-000000000010", "customer": "tom@beckerandsons.net", "amount_cents": 1900, "days_ago": 15},
+  {"id": "0d000000-0000-4000-8000-000000000011", "customer": "tom@beckerandsons.net", "amount_cents": 1900, "days_ago": 45},
+  {"id": "0d000000-0000-4000-8000-000000000012", "customer": "sofia.alvarez@northwindlabs.dev", "amount_cents": 49900, "days_ago": 3},
+  {"id": "0d000000-0000-4000-8000-000000000013", "customer": "sofia.alvarez@northwindlabs.dev", "amount_cents": 7500, "days_ago": 28, "refunds": [{"amount_cents": 2500, "reason": "API Burst Pack only partly used, partial refund approved by billing"}]},
+  {"id": "0d000000-0000-4000-8000-000000000014", "customer": "liam.walsh@gmail.com", "amount_cents": 4900, "days_ago": 60, "refunds": [{"amount_cents": 4900, "reason": "Charged after a confirmed cancellation"}]},
+  {"id": "0d000000-0000-4000-8000-000000000015", "customer": "liam.walsh@gmail.com", "amount_cents": 1900, "days_ago": 4}
+]
