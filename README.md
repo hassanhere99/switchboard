@@ -17,18 +17,22 @@ curl -X POST localhost:8000/api/tickets -H 'content-type: application/json' \
   -d '{"customer_email": "<email>", "subject": "Refunds", "message": "What is your refund policy?"}'
 ```
 
+Open the console at http://localhost:8080 to create tickets, follow runs and approve or reject
+pending actions (it proxies `/api` to the API). For frontend development run `npm run dev` in
+`frontend/` (port 5173, proxies `/api` to localhost:8000).
+
 The worker answers the ticket. Watch the run with `curl -N localhost:8000/api/runs/<run id>/events`
 and read the reply with `curl localhost:8000/api/tickets/<ticket id>`.
 
 ## Development
 
-Requires [uv](https://docs.astral.sh/uv/) and a local Postgres with a `switchboard_test` database
+Requires [uv](https://docs.astral.sh/uv/), Node 22 for the frontend, and a local Postgres with a `switchboard_test` database
 (override with `TEST_DATABASE_URL`).
 
 | command     | does |
 |-------------|------|
 | `make up` / `make down` / `make logs` | run the compose stack |
 | `make migrate` / `make seed` | apply migrations / load demo customers, orders and knowledge base (idempotent) |
-| `make test` | backend tests (pytest via uv) |
-| `make lint` | ruff, ruff format check, mypy |
+| `make test` | backend tests (pytest via uv) and frontend tests (Vitest) |
+| `make lint` | ruff, ruff format check, mypy, ESLint and `tsc` for the frontend |
 | `make fmt`  | apply ruff fixes and formatting |
