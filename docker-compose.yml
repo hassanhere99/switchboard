@@ -38,5 +38,18 @@ services:
     ports:
       - "8000:8000"
 
+  worker:
+    build: ./backend
+    command: ["python", "-m", "switchboard.worker"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://switchboard:switchboard@postgres:5432/switchboard
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 40s
+
 volumes:
   pgdata:

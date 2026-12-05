@@ -13,8 +13,14 @@ from switchboard.models import Base
 
 
 async def table_names(engine: AsyncEngine) -> set[str]:
+    """Tables Alembic manages; the LangGraph checkpointer creates its own `checkpoint*` tables."""
     async with engine.connect() as conn:
-        rows = await conn.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'"))
+        rows = await conn.execute(
+            text(
+                "SELECT tablename FROM pg_tables "
+                "WHERE schemaname='public' AND tablename NOT LIKE 'checkpoint%'"
+            )
+        )
         return {row[0] for row in rows}
 
 
@@ -27,7 +33,15 @@ async def test_downgrade_upgrade_roundtrip(engine: AsyncEngine, alembic_cfg: Con
 
 async def test_models_match_migration(engine: AsyncEngine) -> None:
     def diff(sync_conn) -> list:  # type: ignore[no-untyped-def]
-        context = MigrationContext.configure(sync_conn, opts={"compare_type": True})
+        context = MigrationContext.configure(
+            sync_conn,
+            opts={
+                "compare_type": True,
+                "include_object": lambda obj, name, type_, reflected, compare_to: (
+                    not (type_ == "table" and (name or "").startswith("checkpoint"))
+                ),
+            },
+        )
         return compare_metadata(context, Base.metadata)
 
     async with engine.connect() as conn:

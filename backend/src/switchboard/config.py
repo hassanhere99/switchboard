@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     worker_poll_interval: float = 1.0
     run_timeout_s: int = 300
     max_attempts: int = 3
+    shutdown_grace_s: int = 30
 
     api_keys: str = ""
     cors_origins: str = ""
@@ -37,3 +38,12 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+# USD per million (input, output) tokens, matched by model-name prefix. Models missing here are
+# recorded with zero cost.
+MODEL_PRICES_USD_PER_MTOK: dict[str, tuple[float, float]] = {
+    "fake-chat": (1.0, 2.0),
+    "claude-haiku-5-5": (1.0, 5.0),
+    "claude-sonnet-5-5": (3.0, 15.0),
+}

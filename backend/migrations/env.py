@@ -14,8 +14,17 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 
+def include_object(
+    obj: object, name: str | None, type_: str, reflected: bool, compare_to: object
+) -> bool:
+    """Skip the checkpoint tables that `AsyncPostgresSaver.setup()` creates."""
+    return not (type_ == "table" and reflected and (name or "").startswith("checkpoint"))
+
+
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=Base.metadata)
+    context.configure(
+        connection=connection, target_metadata=Base.metadata, include_object=include_object
+    )
     with context.begin_transaction():
         context.run_migrations()
 

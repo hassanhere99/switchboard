@@ -10,12 +10,21 @@ EMBEDDING_DIM = 1536
 OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
 
 _WORD = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset(
+    "a an and are as at be by can do for from how i in is it my of on or our so that the to we "
+    "what when where which with you your".split()
+)
 
 
 def fake_embedding(text: str) -> list[float]:
-    """Hashed bag-of-words, L2-normalised, so texts sharing words are close in cosine distance."""
+    """Hashed bag-of-words, L2-normalised, so texts sharing words are close in cosine distance.
+
+    Stopwords are skipped, or short heading-only chunks win questions that say "your".
+    """
     vector = [0.0] * EMBEDDING_DIM
     for word in _WORD.findall(text.lower()):
+        if word in _STOPWORDS:
+            continue
         digest = hashlib.blake2b(word.encode(), digest_size=4).digest()
         vector[int.from_bytes(digest) % EMBEDDING_DIM] += 1.0
     norm = math.sqrt(sum(x * x for x in vector))

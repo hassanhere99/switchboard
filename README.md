@@ -12,7 +12,13 @@ cp .env.example .env
 make up
 make seed
 curl localhost:8000/api/readyz
+curl localhost:8000/api/customers   # pick an email
+curl -X POST localhost:8000/api/tickets -H 'content-type: application/json' \
+  -d '{"customer_email": "<email>", "subject": "Refunds", "message": "What is your refund policy?"}'
 ```
+
+The worker answers the ticket. Watch the run with `curl -N localhost:8000/api/runs/<run id>/events`
+and read the reply with `curl localhost:8000/api/tickets/<ticket id>`.
 
 ## Development
 

@@ -38,7 +38,7 @@ backend/
     models.py          # SQLAlchemy ORM models
     events.py          # emit_event(run_id, type, payload)
     api/               # app.py, deps.py, schemas.py, routes/*.py
-    worker/            # __main__.py (loop), queue.py (claim/requeue/reap)
+    worker/            # __main__.py (startup, loops), queue.py (claim/finish/reap), run.py (process_run)
     agents/            # llm.py, fake.py, state.py, graph.py, supervisor.py, specialists.py, prompts.py
     tools/             # billing.py, account.py, kb.py, policy.py, idempotency.py
     memory/            # extract.py, retrieve.py
@@ -78,7 +78,7 @@ Status columns are `text` + CHECK constraint (not PG enums — easier migrations
 - `tool_executions(idempotency_key text PK, tool text, args jsonb, result jsonb, created_at)`
 - `kb_chunks(id, doc_slug, title, chunk_index, content, embedding vector(EMBEDDING_DIM))`; UNIQUE `(doc_slug, chunk_index)`; HNSW index `vector_cosine_ops`.
 - `customer_memories(id, customer_id FK, content, embedding vector(EMBEDDING_DIM), source_run_id FK NULL, created_at)`; HNSW index.
-- LangGraph checkpoint tables: created by `AsyncPostgresSaver.setup()` at worker start (not Alembic).
+- LangGraph checkpoint tables: created by `AsyncPostgresSaver.setup()` at worker start (not Alembic; Alembic's `include_object` ignores them).
 
 `EMBEDDING_DIM` = 1536, defined once in `kb/embeddings.py` and imported by the models and the migration (OpenAI `text-embedding-3-small`; the fake embedder also emits 1536).
 
@@ -101,7 +101,9 @@ RETURNING *;
 - Graph interrupted → run `awaiting_approval`, ticket `awaiting_approval`.
 - Graph finished → run `succeeded`, ticket `resolved` (or `escalated` if the escalate tool ran).
 - Approval decision → run back to `queued`; worker sees a decided approval for this run and resumes with `Command(resume=...)`.
-- SIGTERM: stop claiming, finish in-flight runs (bounded by `SHUTDOWN_GRACE`), exit.
+- SIGTERM: stop claiming, finish in-flight runs (bounded by `SHUTDOWN_GRACE_S`), exit.
+- Each graph invocation is wrapped in `asyncio.wait_for(RUN_TIMEOUT_S)`; a timeout fails the run. Finishing a run is fenced on `status='running' AND locked_by=:worker`, so a run the reaper took back is not overwritten.
+- Graph input for a run = the customer messages with `messages.run_id = run.id` (the API creates the message together with its run). Their ids are used as LangGraph message ids, so a retried run does not duplicate them.
 
 ## Events
 
@@ -112,7 +114,7 @@ Types: `run.started`, `run.resumed`, `agent.routed {route, reason}`, `tool.calle
 `run.completed {status}`, `run.failed {error}`.
 
 SSE endpoint polls `run_events WHERE run_id=? AND id > last_id` every 500ms, honours `Last-Event-ID`,
-sends `id:` = event id, closes after a terminal event (`run.completed`/`run.failed`) or when the run is
+sends `id:` = event id and `data` = `{type, payload, created_at}` (no SSE `event:` name), closes after a terminal event (`run.completed`/`run.failed`) or when the run is
 `awaiting_approval` (client reconnects after decision). No LISTEN/NOTIFY, no Redis.
 
 ## HTTP API (prefix `/api`)
@@ -145,14 +147,15 @@ Auth (phase 9): `Authorization: Bearer <key>` checked against `API_KEYS` (comma-
   (e.g. "refund" → billing route → `list_orders` then `issue_refund`). Tests can pass a scripted responder.
   The fake is a first-class dev/test mode, not a stub.
 - Timeouts and `max_retries` from settings.
-- Token usage read from `AIMessage.usage_metadata`; cost from a small price table in config; summed onto `runs`.
+- Token usage is collected per run with `UsageMetadataCallbackHandler` (from `AIMessage.usage_metadata`, keyed by model name); cost from a small price table in `config.py` matched by model-name prefix (unknown models cost 0 and log a warning); added onto `runs`.
 
-Embeddings (`kb/embeddings.py`): `EMBEDDINGS_PROVIDER=openai|fake`. Fake = deterministic hashed bag-of-words → 1536-d, L2-normalised (so similar text retrieves similar chunks in tests).
+Embeddings (`kb/embeddings.py`): `EMBEDDINGS_PROVIDER=openai|fake`. Fake = deterministic hashed bag-of-words (stopwords skipped) → 1536-d, L2-normalised (so similar text retrieves similar chunks in tests).
 
 ## Graph (`agents/graph.py`)
 
 State (`agents/state.py`, TypedDict): `messages` (add_messages), `ticket_id`, `customer_id`, `run_id`,
-`memories: list[str]`, `route: str | None`, `hops: int`, `escalated: bool`.
+`profile: str`, `memories: list[str]`, `route: str | None`, `hops: int`, `escalated: bool`.
+Phase 3 uses only `messages`, the three ids and `profile`; the ticket's `escalated` status is set by the tool in the DB.
 
 ```
 START → load_context → supervisor ─┬─ billing   ─┐
@@ -160,7 +163,7 @@ START → load_context → supervisor ─┬─ billing   ─┐
                                     ├─ knowledge ─┘
                                     └─ respond → extract_memories → END
 ```
-- `load_context`: customer profile + top-5 memories by similarity to the latest customer message (phase 6; empty before).
+- `load_context`: customer profile (one line in `profile`) + top-5 memories by similarity to the latest customer message (phase 6; empty before).
 - `supervisor`: `with_structured_output(Route{route: Literal['billing','account','knowledge','respond'], reason})`. Emits `agent.routed`. Forces `respond` when `hops >= MAX_HOPS`.
 - Specialists: each is a small ReAct loop (model.bind_tools ↔ ToolNode) compiled as a subgraph with its own tool set and system prompt. Max 6 tool iterations.
 - `respond`: writes the final customer-facing reply into `messages` table (role `agent`) and emits `message.created`.
@@ -209,5 +212,5 @@ exits 1 if pass rate < `--min-pass` (default 1.0 for fake, 0.8 for live). CI run
 
 `DATABASE_URL`, `LLM_PROVIDER` (fake|real), `SUPERVISOR_MODEL`, `SPECIALIST_MODEL`, `MEMORY_MODEL`, `LLM_FALLBACK_MODEL`,
 `LLM_TIMEOUT_S`, `LLM_MAX_RETRIES`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `EMBEDDINGS_PROVIDER`,
-`AUTO_REFUND_LIMIT_CENTS`, `MAX_HOPS`, `WORKER_CONCURRENCY`, `WORKER_POLL_INTERVAL`, `RUN_TIMEOUT_S`, `MAX_ATTEMPTS`,
+`AUTO_REFUND_LIMIT_CENTS`, `MAX_HOPS`, `WORKER_CONCURRENCY`, `WORKER_POLL_INTERVAL`, `RUN_TIMEOUT_S`, `MAX_ATTEMPTS`, `SHUTDOWN_GRACE_S`,
 `API_KEYS`, `CORS_ORIGINS`, `LOG_LEVEL`, `LOG_JSON`.

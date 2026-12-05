@@ -1,6 +1,6 @@
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -8,6 +8,9 @@ from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -16,14 +19,34 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from switchboard.agents.graph import Graph, build_graph
 from switchboard.api.app import create_app
-from switchboard.db import get_session
+from switchboard.config import get_settings
+from switchboard.db import get_engine, get_session, get_sessionmaker, psycopg_conninfo
+from switchboard.models import Run
+from switchboard.seed import seed
+from switchboard.worker.queue import claim_run
+from switchboard.worker.run import process_run
 
 BACKEND_DIR = Path(__file__).parent.parent
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL",
     "postgresql+psycopg://switchboard:switchboard@localhost:5432/switchboard_test",
 )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def use_test_database() -> Iterator[None]:
+    """Code that opens its own sessions (tools, events, worker) must hit the test database."""
+    patch = pytest.MonkeyPatch()
+    patch.setenv("DATABASE_URL", TEST_DATABASE_URL)
+    caches = (get_settings, get_engine, get_sessionmaker)
+    for cache in caches:
+        cache.cache_clear()
+    yield
+    patch.undo()
+    for cache in caches:
+        cache.cache_clear()
 
 
 @pytest.fixture(scope="session")
@@ -59,7 +82,8 @@ async def clean_db(engine: AsyncEngine) -> None:
             await conn.execute(
                 text(
                     "SELECT string_agg(format('%I', tablename), ', ') FROM pg_tables "
-                    "WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
+                    "WHERE schemaname = 'public' "
+                    "AND tablename NOT IN ('alembic_version', 'checkpoint_migrations')"
                 )
             )
         ).scalar_one()
@@ -89,3 +113,37 @@ async def app(engine: AsyncEngine) -> AsyncIterator[FastAPI]:
 async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
+
+
+@pytest.fixture
+async def seeded(session: AsyncSession, seed_dir: Path) -> None:
+    await seed(session, seed_dir)
+
+
+@pytest.fixture(scope="session")
+async def graph(engine: AsyncEngine) -> AsyncIterator[Graph]:
+    """Graph on a real AsyncPostgresSaver, set up exactly as the worker does."""
+    pool = AsyncConnectionPool(
+        psycopg_conninfo(TEST_DATABASE_URL),
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        open=False,
+    )
+    await pool.open()
+    checkpointer = AsyncPostgresSaver(pool)  # type: ignore[arg-type]
+    await checkpointer.setup()
+    yield build_graph(checkpointer)
+    await pool.close()
+
+
+@pytest.fixture
+def work_once(graph: Graph) -> Callable[[], Awaitable[Run | None]]:
+    """Claim and process one queued run, like a single iteration of the worker loop."""
+
+    async def work() -> Run | None:
+        async with get_sessionmaker()() as session:
+            run = await claim_run(session, "test-worker")
+        if run is not None:
+            await process_run(graph, run, "test-worker")
+        return run
+
+    return work

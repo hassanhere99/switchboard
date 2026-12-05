@@ -5,6 +5,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from switchboard.api.routes import customers, runs, tickets
 from switchboard.config import get_settings
 from switchboard.db import get_session
 from switchboard.logging import configure_logging
@@ -31,6 +32,8 @@ def create_app() -> FastAPI:
     configure_logging(settings.log_level, settings.log_json)
     app = FastAPI(title="switchboard")
     app.include_router(router)
+    for module in (customers, runs, tickets):
+        app.include_router(module.router, prefix="/api")
     return app
 
 
