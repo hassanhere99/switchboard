@@ -20,9 +20,11 @@ seed:
 
 test:
 	cd backend && uv run pytest
+	cd frontend && npm test
 
 lint:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy
+	cd frontend && npm run lint && npm run typecheck
 
 fmt:
 	cd backend && uv run ruff check --fix . && uv run ruff format .
