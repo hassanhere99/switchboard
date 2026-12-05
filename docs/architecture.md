@@ -104,6 +104,7 @@ RETURNING *;
 - SIGTERM: stop claiming, finish in-flight runs (bounded by `SHUTDOWN_GRACE_S`), exit.
 - Each graph invocation is wrapped in `asyncio.wait_for(RUN_TIMEOUT_S)`; a timeout fails the run. Finishing a run is fenced on `status='running' AND locked_by=:worker`, so a run the reaper took back is not overwritten.
 - Graph input for a run = the customer messages with `messages.run_id = run.id` (the API creates the message together with its run). Their ids are used as LangGraph message ids, so a retried run does not duplicate them.
+- A reclaimed run looks at the thread's checkpoint first: if it belongs to this run and has pending nodes, the worker continues it (`ainvoke(None)`); if the graph already finished, it only closes the run. A fresh input is sent only when the checkpoint is from an earlier run.
 
 ## Events
 
@@ -155,7 +156,7 @@ Embeddings (`kb/embeddings.py`): `EMBEDDINGS_PROVIDER=openai|fake`. Fake = deter
 
 State (`agents/state.py`, TypedDict): `messages` (add_messages), `ticket_id`, `customer_id`, `run_id`,
 `profile: str`, `memories: list[str]`, `route: str | None`, `hops: int`, `escalated: bool`.
-Phase 3 uses only `messages`, the three ids and `profile`; the ticket's `escalated` status is set by the tool in the DB.
+`route` and `hops` are per-run: the worker resets them in the graph input of every run. The ticket's `escalated` status is set by the tool in the DB, so the state has no `escalated` field yet.
 
 ```
 START → load_context → supervisor ─┬─ billing   ─┐
@@ -164,9 +165,9 @@ START → load_context → supervisor ─┬─ billing   ─┐
                                     └─ respond → extract_memories → END
 ```
 - `load_context`: customer profile (one line in `profile`) + top-5 memories by similarity to the latest customer message (phase 6; empty before).
-- `supervisor`: `with_structured_output(Route{route: Literal['billing','account','knowledge','respond'], reason})`. Emits `agent.routed`. Forces `respond` when `hops >= MAX_HOPS`.
+- `supervisor`: `with_structured_output(Route{route: Literal['billing','account','knowledge','respond'], reason})`. Emits `agent.routed`. Increments `hops` on every pass and forces `respond` (without a model call) when `hops >= MAX_HOPS`. Control returns to it after each specialist, which normally picks `respond`. The fake supervisor routes to a specialist only if nobody has answered the latest customer message yet.
 - Specialists: each is a small ReAct loop (model.bind_tools ↔ ToolNode) compiled as a subgraph with its own tool set and system prompt. Max 6 tool iterations.
-- `respond`: writes the final customer-facing reply into `messages` table (role `agent`) and emits `message.created`.
+- `respond`: one `specialist`-role model call (no tools) writes the customer-facing reply from the conversation; it is added to `messages`, stored in the `messages` table (role `agent`, once per run) and announced with `message.created`.
 - `extract_memories` (phase 6).
 - Checkpointer: `AsyncPostgresSaver`, `thread_id=str(ticket_id)`.
 
@@ -175,7 +176,7 @@ Tools get `run_id`, `customer_id`, `tool_call_id` via `InjectedState` / `Injecte
 | tool | agent | side effect | approval |
 |---|---|---|---|
 | `get_customer_profile` | all | no | no |
-| `list_orders` | billing | no | no |
+| `list_orders(order_id?)` | billing | no | no |
 | `issue_refund(order_id, amount_cents, reason)` | billing | yes | if `amount_cents > AUTO_REFUND_LIMIT_CENTS` (5000) |
 | `update_email(new_email)` | account | yes | no |
 | `delete_account(reason)` | account | yes | always |
