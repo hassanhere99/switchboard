@@ -1,3 +1,4 @@
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
@@ -7,10 +8,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
+from sqlalchemy import select
 
 from switchboard.agents.llm import get_chat_model
 from switchboard.agents.state import GraphState
+from switchboard.db import get_sessionmaker
 from switchboard.events import emit_event
+from switchboard.models import RunEvent
 
 MAX_TOOL_ITERATIONS = 6
 
@@ -25,17 +29,34 @@ def _tool_iterations(state: GraphState) -> int:
     return count
 
 
+async def _announced(run_id: uuid.UUID, tool_call_id: str) -> bool:
+    """A tool node that paused for approval runs again after the resume; announce each call once."""
+    async with get_sessionmaker()() as session:
+        return (
+            await session.scalar(
+                select(RunEvent.id)
+                .where(
+                    RunEvent.run_id == run_id,
+                    RunEvent.type == "tool.called",
+                    RunEvent.payload["tool_call_id"].astext == tool_call_id,
+                )
+                .limit(1)
+            )
+        ) is not None
+
+
 async def _emit_tool_events(
     request: ToolCallRequest,
     execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
 ) -> ToolMessage | Command[Any]:
     call = request.tool_call
     run_id = request.state["run_id"]
-    await emit_event(
-        run_id,
-        "tool.called",
-        {"tool": call["name"], "args": call["args"], "tool_call_id": call["id"]},
-    )
+    if not await _announced(run_id, str(call["id"])):
+        await emit_event(
+            run_id,
+            "tool.called",
+            {"tool": call["name"], "args": call["args"], "tool_call_id": call["id"]},
+        )
     result = await execute(request)
     if isinstance(result, ToolMessage):
         await emit_event(

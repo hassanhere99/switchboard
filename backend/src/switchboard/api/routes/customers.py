@@ -10,5 +10,7 @@ router = APIRouter(tags=["customers"])
 
 @router.get("/customers")
 async def list_customers(session: Session) -> list[CustomerOut]:
-    customers = await session.scalars(select(Customer).order_by(Customer.name))
+    customers = await session.scalars(
+        select(Customer).where(Customer.deleted_at.is_(None)).order_by(Customer.name)
+    )
     return [CustomerOut.model_validate(c) for c in customers]

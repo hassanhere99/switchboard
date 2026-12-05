@@ -14,6 +14,8 @@ from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel
 
+from switchboard.agents.prompts import TRANSIENT
+
 FAKE_MODEL_NAME = "fake-chat"
 
 # (conversation so far, names of the tools bound to the model) -> next AI message
@@ -34,16 +36,25 @@ BILLING_WORDS = ("refund", "charge", "invoice", "order", "payment", "billed", "b
 ACCOUNT_WORDS = ("email", "my account")
 UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+DOLLARS_PATTERN = re.compile(r"\$(\d+(?:\.\d{1,2})?)")
+ORDER_LINE_PATTERN = re.compile(r"(\d+\.\d\d) \w+, status \w+, refunded (\d+\.\d\d)")
+DELETE_PHRASES = ("delete my account", "close my account")
+
+
+def _is_instruction(message: BaseMessage) -> bool:
+    return isinstance(message, HumanMessage) and bool(message.additional_kwargs.get(TRANSIENT))
 
 
 def _question(messages: list[BaseMessage]) -> str:
-    return next(m.text for m in reversed(messages) if isinstance(m, HumanMessage))
+    return next(
+        m.text for m in reversed(messages) if isinstance(m, HumanMessage) and not _is_instruction(m)
+    )
 
 
 def _answers_since_question(messages: list[BaseMessage]) -> list[AIMessage]:
     answers: list[AIMessage] = []
     for message in reversed(messages):
-        if isinstance(message, HumanMessage):
+        if isinstance(message, HumanMessage) and not _is_instruction(message):
             break
         if isinstance(message, AIMessage) and message.text:
             answers.append(message)
@@ -84,6 +95,21 @@ def _after_tool(result: ToolMessage) -> AIMessage:
     return AIMessage(result.text)
 
 
+def _refund_call(question: str, orders: str) -> AIMessage | None:
+    """Refund the order named in the question: the `$` amount asked for, else what is left."""
+    order_id = UUID_PATTERN.search(question)
+    line = ORDER_LINE_PATTERN.search(orders)
+    if order_id is None or line is None:
+        return None
+    dollars = DOLLARS_PATTERN.search(question)
+    cents = (
+        round(float(dollars.group(1)) * 100)
+        if dollars
+        else round((float(line.group(1)) - float(line.group(2))) * 100)
+    )
+    return tool_call("issue_refund", order_id=order_id.group(), amount_cents=cents, reason=question)
+
+
 def keyword_responder(messages: list[BaseMessage], tools: list[str]) -> AIMessage:
     """Deterministic stand-in for the supervisor, the specialists and the final reply.
 
@@ -95,14 +121,20 @@ def keyword_responder(messages: list[BaseMessage], tools: list[str]) -> AIMessag
     if not tools:
         return _respond(messages)
     last = messages[-1]
-    if isinstance(last, ToolMessage):
-        return _after_tool(last)
     question = _question(messages)
+    if isinstance(last, ToolMessage):
+        if last.name == "list_orders" and "issue_refund" in tools and "refund" in question.lower():
+            refund = _refund_call(question, last.text)
+            if refund is not None:
+                return refund
+        return _after_tool(last)
     if any(word in question.lower() for word in ("human", "manager", "real person")):
         return tool_call("escalate_to_human", reason=question)
     if "list_orders" in tools:
         order_id = UUID_PATTERN.search(question)
         return tool_call("list_orders", **({"order_id": order_id.group()} if order_id else {}))
+    if "delete_account" in tools and any(p in question.lower() for p in DELETE_PHRASES):
+        return tool_call("delete_account", reason=question)
     if "update_email" in tools:
         email = EMAIL_PATTERN.search(question)
         if email:

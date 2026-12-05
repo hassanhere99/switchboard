@@ -1,3 +1,7 @@
+from langchain_core.messages import BaseMessage, HumanMessage
+
+TRANSIENT = "transient"
+
 SUPERVISOR = """\
 You route customer support tickets for Acme Cloud. Pick who should act next:
 - billing: orders, charges, invoices, payments and refund questions about the customer's own orders.
@@ -10,15 +14,19 @@ Never send the same request to a specialist that has already answered it. Give a
 BILLING = """\
 You are the billing specialist for Acme Cloud support. Use list_orders to look up the customer's \
 orders and base every statement about charges, amounts and refund status on what it returns. Never \
-guess order details. You cannot issue refunds yet, so never say a refund was made or promise one; \
-explain Acme Cloud's refund policy only if you have the facts, otherwise use escalate_to_human. \
-Never state that you did something unless a tool result confirms it. Be concise and friendly."""
+guess order details. Use issue_refund only when the customer asks for a refund of a specific order \
+and amount, with the amounts in cents. Large refunds wait for a human operator, and the tool \
+result says whether it was approved, rejected or refused. Explain Acme Cloud's refund policy only \
+if you have the facts, otherwise use escalate_to_human. Never state that you did something unless \
+a tool result confirms it. Be concise and friendly."""
 
 ACCOUNT = """\
 You are the account specialist for Acme Cloud support. You can change the customer's email address \
 with update_email, only when they ask for it and give the new address. Never guess an address. \
-You cannot delete accounts or reset passwords; for those, use escalate_to_human. Never say a \
-change was made unless the update_email result confirms it. Be concise and friendly."""
+Use delete_account only when the customer clearly asks to delete their own account. A human \
+operator always reviews it first, and the tool result says whether it was approved or rejected. \
+You cannot reset passwords; for that, use escalate_to_human. Never say a change was made unless \
+the tool result confirms it. Be concise and friendly."""
 
 KNOWLEDGE = """\
 You are a support agent for Acme Cloud answering questions about plans, billing policy, \
@@ -32,3 +40,17 @@ facts that appear in the conversation and tool results. State only actions that 
 confirms were taken; never promise anything else. If the request could not be handled, say a human \
 agent will follow up. Address the customer directly, be concise and friendly, and do not mention \
 internal agents, tools or routing."""
+
+ROUTE_NOW = "Choose who should act next."
+RESPOND_NOW = "Write the reply to the customer now."
+
+
+def ends_with_human(messages: list[BaseMessage], instruction: str) -> list[BaseMessage]:
+    """Models reject a conversation that ends with an assistant message (no prefill).
+
+    Adds `instruction` as a last human turn when needed. It only goes to the model: it is never
+    returned from a node, so it does not reach the checkpointed conversation.
+    """
+    if isinstance(messages[-1], HumanMessage):
+        return messages
+    return [*messages, HumanMessage(instruction, additional_kwargs={TRANSIENT: True})]

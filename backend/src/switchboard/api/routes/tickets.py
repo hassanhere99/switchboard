@@ -97,6 +97,9 @@ async def add_message(
     ticket = await session.get(Ticket, ticket_id)
     if ticket is None:
         raise HTTPException(404, "ticket not found")
+    customer = await session.get_one(Customer, ticket.customer_id)
+    if customer.deleted_at is not None:
+        raise HTTPException(409, "account has been deleted")
     message, run = await _enqueue_message(session, ticket_id, body.content)
     ticket.status = "open"
     await session.commit()

@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -70,3 +71,21 @@ class MessageCreate(BaseModel):
 class MessageCreated(BaseModel):
     message: MessageOut
     run: RunOut
+
+
+class ApprovalOut(Out):
+    id: uuid.UUID
+    run_id: uuid.UUID
+    ticket_id: uuid.UUID
+    action: str
+    payload: dict[str, Any]
+    status: str
+    decision_reason: str | None
+    decided_by: str | None
+    decided_at: datetime | None
+    created_at: datetime
+
+
+class Decision(BaseModel):
+    approved: bool
+    reason: str = ""

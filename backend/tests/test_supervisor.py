@@ -3,11 +3,12 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 from httpx import AsyncClient
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from switchboard.agents.fake import FakeChatModel, tool_call
+from switchboard.agents.fake import FakeChatModel, keyword_responder, tool_call
+from switchboard.agents.graph import Graph
 from switchboard.config import get_settings
 from switchboard.models import Customer, Message, Order, Run, RunEvent
 
@@ -144,8 +145,8 @@ async def test_specialists_only_get_their_own_tools(
         await session.commit()
 
     assert list(bound.values()) == [
-        ["list_orders", "get_customer_profile", "escalate_to_human"],
-        ["update_email", "get_customer_profile", "escalate_to_human"],
+        ["list_orders", "issue_refund", "get_customer_profile", "escalate_to_human"],
+        ["update_email", "delete_account", "get_customer_profile", "escalate_to_human"],
         ["search_kb", "get_customer_profile", "escalate_to_human"],
     ]
 
@@ -257,3 +258,35 @@ async def test_reclaimed_run_continues_from_its_checkpoint(
     assert await agent_reply(client, ticket_id) == "Your orders look fine."
     human = [m.role for m in (await session.scalars(select(Message)))]
     assert human == ["customer", "agent"]
+
+
+async def test_supervisor_and_respond_never_end_the_conversation_with_an_assistant_message(
+    client: AsyncClient,
+    session: AsyncSession,
+    seeded: None,
+    work_once: WorkOnce,
+    graph: Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Current Anthropic models reject a conversation whose last message is the assistant's."""
+    last_messages: dict[str, list[BaseMessage]] = {"supervisor": [], "respond": []}
+
+    def recording(name: str) -> Callable[[str], FakeChatModel]:
+        def responder(messages: list[BaseMessage], tools: list[str]) -> AIMessage:
+            last_messages[name].append(messages[-1])
+            return keyword_responder(messages, tools)
+
+        return lambda role: FakeChatModel(responder=responder)
+
+    monkeypatch.setattr("switchboard.agents.supervisor.get_chat_model", recording("supervisor"))
+    monkeypatch.setattr("switchboard.agents.graph.get_chat_model", recording("respond"))
+    ticket_id, run_id = await submit(client, "How do I export my data?")
+    await work_once()
+
+    # The supervisor runs twice: once on the customer's message, once after the specialist's answer.
+    assert len(last_messages["supervisor"]) == 2 and len(last_messages["respond"]) == 1
+    assert all(isinstance(m, HumanMessage) for m in sum(last_messages.values(), []))
+    assert await routes(session, run_id) == ["knowledge", "respond"]
+    await agent_reply(client, ticket_id)
+    state = await graph.aget_state({"configurable": {"thread_id": ticket_id}})
+    assert not any(m.additional_kwargs.get("transient") for m in state.values["messages"])

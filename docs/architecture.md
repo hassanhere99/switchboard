@@ -65,7 +65,7 @@ Frontend: Vite, React 19, TypeScript strict, react-router, TanStack Query, plain
 All ids are UUID (`gen_random_uuid()`) except `run_events.id` (bigserial). Timestamps are `timestamptz`.
 Status columns are `text` + CHECK constraint (not PG enums — easier migrations).
 
-- `customers(id, email UNIQUE, name, plan ['free','pro','enterprise'], created_at)`
+- `customers(id, email UNIQUE, name, plan ['free','pro','enterprise'], created_at, deleted_at NULL)`
 - `orders(id, customer_id FK, amount_cents int, refunded_cents int default 0, currency, status ['paid','refunded','partially_refunded'], created_at)`
 - `refunds(id, order_id FK, amount_cents, reason, idempotency_key UNIQUE, created_at)`
 - `tickets(id, customer_id FK, subject, status ['open','awaiting_approval','escalated','resolved','failed'], created_at, updated_at)`
@@ -98,9 +98,9 @@ RETURNING *;
 - Idle → sleep `WORKER_POLL_INTERVAL` (default 1s). Concurrency: `WORKER_CONCURRENCY` asyncio tasks (default 4).
 - Reaper (every 30s): `running` with `locked_at < now() - RUN_TIMEOUT` → back to `queued` if `attempts < MAX_ATTEMPTS` (3) else `failed`.
 - Graph raised → `failed`, `error` set, ticket `failed`, event `run.failed`.
-- Graph interrupted → run `awaiting_approval`, ticket `awaiting_approval`.
+- Graph interrupted (checked on the graph state after every invocation) → run `awaiting_approval`, ticket `awaiting_approval`, `attempts` reset to 0. Fenced like finishing a run. If no approval of the run is pending any more by then (an operator was faster than the worker), the run goes straight back to `queued`.
 - Graph finished → run `succeeded`, ticket `resolved` (or `escalated` if the escalate tool ran).
-- Approval decision → run back to `queued`; worker sees a decided approval for this run and resumes with `Command(resume=...)`.
+- Approval decision → in the same transaction, once the run has no pending approval left (the run row is locked to order concurrent decisions), the run goes back to `queued` and the ticket to `open`. A worker that claims it finds the interrupt in the checkpoint and resumes with `Command(resume={"approved", "reason"})` (a map of interrupt id → decision when the graph has several), emitting `run.resumed` instead of `run.started`. A claimed run whose interrupt still has an undecided approval is parked again without invoking the graph.
 - SIGTERM: stop claiming, finish in-flight runs (bounded by `SHUTDOWN_GRACE_S`), exit.
 - Each graph invocation is wrapped in `asyncio.wait_for(RUN_TIMEOUT_S)`; a timeout fails the run. Finishing a run is fenced on `status='running' AND locked_by=:worker`, so a run the reaper took back is not overwritten.
 - Graph input for a run = the customer messages with `messages.run_id = run.id` (the API creates the message together with its run). Their ids are used as LangGraph message ids, so a retried run does not duplicate them.
@@ -109,7 +109,7 @@ RETURNING *;
 ## Events
 
 `emit_event(run_id, type, payload)` inserts into `run_events` in its own short transaction.
-Types: `run.started`, `run.resumed`, `agent.routed {route, reason}`, `tool.called {tool, args, tool_call_id}`,
+Types: `run.started`, `run.resumed`, `agent.routed {route, reason}`, `tool.called {tool, args, tool_call_id}` (once per call, not again when a paused tool node re-runs),
 `tool.result {tool, tool_call_id, ok, summary}`, `approval.requested {approval_id, action, payload}`,
 `approval.decided {approval_id, approved, reason}`, `message.created {message_id, role}`,
 `run.completed {status}`, `run.failed {error}`.
@@ -131,7 +131,7 @@ sends `id:` = event id and `data` = `{type, payload, created_at}` (no SSE `event
 | GET | `/runs/{id}` | run incl. tokens/cost |
 | GET | `/runs/{id}/events` | SSE |
 | GET | `/approvals` | `?status=pending` |
-| POST | `/approvals/{id}/decision` | `{approved: bool, reason: str}` → 200; 409 if already decided |
+| POST | `/approvals/{id}/decision` | `{approved: bool, reason: str}` → 200; 404 unknown, 409 if already decided. `decided_by` from the `X-Operator` header (default `operator`) until auth exists |
 | GET | `/customers` | list (for the demo UI's "new ticket" form) |
 
 Errors: `{"detail": "..."}` with correct status codes. Pydantic schemas in `api/schemas.py`, never return ORM objects.
@@ -167,6 +167,7 @@ START → load_context → supervisor ─┬─ billing   ─┐
 - `load_context`: customer profile (one line in `profile`) + top-5 memories by similarity to the latest customer message (phase 6; empty before).
 - `supervisor`: `with_structured_output(Route{route: Literal['billing','account','knowledge','respond'], reason})`. Emits `agent.routed`. Increments `hops` on every pass and forces `respond` (without a model call) when `hops >= MAX_HOPS`. Control returns to it after each specialist, which normally picks `respond`. The fake supervisor routes to a specialist only if nobody has answered the latest customer message yet.
 - Specialists: each is a small ReAct loop (model.bind_tools ↔ ToolNode) compiled as a subgraph with its own tool set and system prompt. Max 6 tool iterations.
+- `supervisor` and `respond` end their model input with a human turn: when the conversation's last message is not from a human (a specialist's answer), a transient `HumanMessage` instruction is appended to what the model sees, because current Anthropic models reject a conversation that ends with an assistant message. It is never written to the state.
 - `respond`: one `specialist`-role model call (no tools) writes the customer-facing reply from the conversation; it is added to `messages`, stored in the `messages` table (role `agent`, once per run) and announced with `message.created`.
 - `extract_memories` (phase 6).
 - Checkpointer: `AsyncPostgresSaver`, `thread_id=str(ticket_id)`.
@@ -190,12 +191,26 @@ Inside a side-effecting tool, in this order:
 2. If policy requires approval: upsert `approvals` row keyed `(run_id, tool_call_id)` (ON CONFLICT DO NOTHING),
    emit `approval.requested` (only when newly inserted), then `decision = interrupt({"approval_id": ...})`.
    On resume `decision = {"approved": bool, "reason": str}`. Rejected → return "Rejected by operator: …".
-3. Execute through `run_idempotent(key=f"{run_id}:{tool_call_id}", tool, args, fn)`: in one transaction,
-   `SELECT ... FOR UPDATE` on `tool_executions`; if present return stored result; else perform the effect
-   and insert the row. Effect + record commit atomically.
+3. Execute through `run_idempotent(key=f"{run_id}:{tool_call_id}", tool, args, effect)`: in one transaction, claim the key with
+   `INSERT INTO tool_executions ... ON CONFLICT DO NOTHING` (`SELECT ... FOR UPDATE` cannot lock a row that does not exist yet).
+   A concurrent caller blocks on that insert until the first transaction ends, then returns its stored result. If the key was claimed,
+   the effect runs on the same session and the result is stored; effect and record commit atomically.
 
 `tool_call_id` is stable across resume because the AIMessage containing it is checkpointed.
+Resuming re-executes the whole tool node. Because the effect may already have committed (a crash after it), the tool first
+returns the stored result when its key is recorded, instead of validating again against state the effect has changed.
+After `interrupt` returns, the tool reads the decision from its `approvals` row, not from the resume value: LangGraph matches
+resume values to `interrupt()` calls by call order, which does not follow tool calls when one AI message makes several.
 Test this explicitly: approve → resume → kill/resume again → exactly one `refunds` row.
+
+Several gated calls in one AI message: the tool node runs them concurrently, each creates its approval row (and `approval.requested`),
+and LangGraph surfaces a single interrupt for the node. The run is requeued only when every approval of the run is decided, then
+resumed once; each call proceeds or is rejected on its own approval. An approval is never resumed half-decided.
+
+`issue_refund` locks the order row (`FOR UPDATE`) in the effect and checks the refundable amount again, so concurrent refunds of one
+order cannot exceed it, whatever the approvals said earlier. `delete_account` is a soft delete: `customers.deleted_at` is set, the email
+becomes `deleted-<id>@deleted.invalid` and the name `Deleted customer`, and the customer's memories are deleted. Tickets, messages, orders
+and refunds stay for audit. Deleted customers are hidden from `GET /customers` and cannot open tickets or add messages (404/409).
 
 ## Memory (phase 6)
 
