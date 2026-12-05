@@ -21,9 +21,9 @@ log = structlog.get_logger()
 async def build_input(run: Run) -> dict[str, Any]:
     """Graph input for a run: the customer messages that triggered it.
 
-    Message ids double as LangGraph message ids, so re-running a retried run does not duplicate
-    them in the checkpointed conversation. Resuming after an approval decision (Phase 5) returns
-    `Command(resume=...)` from here instead.
+    Message ids double as LangGraph message ids, so they never duplicate in the checkpointed
+    conversation. `route` and `hops` are reset because they are per-run state.
+    Resuming after an approval decision (Phase 5) returns `Command(resume=...)` from here instead.
     """
     async with get_sessionmaker()() as session:
         ticket = await session.get_one(Ticket, run.ticket_id)
@@ -39,6 +39,8 @@ async def build_input(run: Run) -> dict[str, Any]:
         "ticket_id": run.ticket_id,
         "customer_id": ticket.customer_id,
         "run_id": run.id,
+        "route": None,
+        "hops": 0,
     }
 
 
@@ -53,8 +55,13 @@ async def process_run(graph: Graph, run: Run, worker_id: str) -> None:
     await emit_event(run.id, "run.started", {"attempt": run.attempts})
     error: str | None = None
     try:
-        graph_input: Any = await build_input(run)
-        await asyncio.wait_for(graph.ainvoke(graph_input, config), get_settings().run_timeout_s)
+        # A reclaimed run finds its own checkpoint: continue it rather than feed the input in
+        # again, which would restart the graph and repeat steps that already ran.
+        snapshot = await graph.aget_state(config)
+        started_before = str(snapshot.values.get("run_id")) == str(run.id)
+        if not started_before or snapshot.next:
+            graph_input: Any = None if started_before else await build_input(run)
+            await asyncio.wait_for(graph.ainvoke(graph_input, config), get_settings().run_timeout_s)
     except Exception as exc:
         run_log.exception("run failed")
         error = str(exc) or type(exc).__name__
