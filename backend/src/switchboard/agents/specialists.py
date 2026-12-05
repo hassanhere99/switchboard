@@ -11,6 +11,7 @@ from langgraph.types import Command
 from sqlalchemy import select
 
 from switchboard.agents.llm import get_chat_model
+from switchboard.agents.prompts import customer_section
 from switchboard.agents.state import GraphState
 from switchboard.db import get_sessionmaker
 from switchboard.events import emit_event
@@ -78,7 +79,9 @@ def make_specialist(name: str, system_prompt: str, tools: Sequence[BaseTool]) ->
 
     async def call_model(state: GraphState) -> dict[str, Any]:
         model = get_chat_model("specialist").bind_tools(tools)
-        system = SystemMessage(f"{system_prompt}\n\nCustomer: {state['profile']}")
+        system = SystemMessage(
+            f"{system_prompt}\n\n{customer_section(state['profile'], state['memories'])}"
+        )
         return {"messages": [await model.ainvoke([system, *state["messages"]])]}
 
     def after_model(state: GraphState) -> str:

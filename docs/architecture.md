@@ -214,9 +214,18 @@ and refunds stay for audit. Deleted customers are hidden from `GET /customers` a
 
 ## Memory (phase 6)
 
-After `respond`, `extract_memories` asks the `memory` model for ≤3 durable facts about the customer
-(preferences, plan context, recurring issues — not one-off ticket details). Skip if cosine similarity
-> 0.9 to an existing memory. Stored with embedding + `source_run_id`.
+`load_context` embeds the customer's latest message and loads the top 5 closest `customer_memories` of that customer only
+(`WHERE customer_id = ...`). They go into the system prompt of the specialists and `respond` as a "Notes from earlier tickets"
+section; they are state, never conversation messages.
+
+After `respond`, `extract_memories` sends this run's exchange to the `memory` model (`with_structured_output`) for at most 3 durable
+facts (preferences, team/plan context, recurring issues; not one-off ticket details). The prompt forbids secrets and personal data
+and a regex drops facts that contain card/phone-like digit runs, email addresses, passwords or API keys. A fact is skipped when its
+cosine similarity to an existing memory of the customer is > 0.9 (`<=>` distance < 0.1). Otherwise it is stored with its
+embedding and `source_run_id`. A run that already stored memories stores none on a replay.
+
+Extraction failures are logged and never fail the run. The insert holds a share lock on the customer row and checks `deleted_at`, so
+a deleted customer gets no memories, including when `delete_account` ran earlier in the same run.
 
 ## Evals (phase 8)
 

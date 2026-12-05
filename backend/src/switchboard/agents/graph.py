@@ -1,6 +1,6 @@
 from typing import Any
 
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -14,6 +14,8 @@ from switchboard.agents.state import GraphState
 from switchboard.agents.supervisor import supervisor
 from switchboard.db import get_sessionmaker
 from switchboard.events import emit_event
+from switchboard.memory.extract import extract_memories
+from switchboard.memory.retrieve import relevant_memories
 from switchboard.models import Customer, Message
 from switchboard.tools.account import (
     delete_account,
@@ -32,7 +34,13 @@ NO_ANSWER = "I could not complete this request. A human agent will follow up."
 async def load_context(state: GraphState) -> dict[str, Any]:
     async with get_sessionmaker()() as session:
         customer = await session.get_one(Customer, state["customer_id"])
-    return {"profile": f"{customer.name}, {customer.plan} plan"}
+    question = next(
+        (m.text for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), ""
+    )
+    return {
+        "profile": f"{customer.name}, {customer.plan} plan",
+        "memories": await relevant_memories(customer.id, question),
+    }
 
 
 async def respond(state: GraphState) -> dict[str, Any]:
@@ -40,7 +48,9 @@ async def respond(state: GraphState) -> dict[str, Any]:
 
     Repeating the node on a retried run does not store a second message.
     """
-    system = SystemMessage(f"{prompts.RESPOND}\n\nCustomer: {state['profile']}")
+    system = SystemMessage(
+        f"{prompts.RESPOND}\n\n{prompts.customer_section(state['profile'], state['memories'])}"
+    )
     messages = ends_with_human([system, *state["messages"]], prompts.RESPOND_NOW)
     reply = await get_chat_model("specialist").ainvoke(messages)
     async with get_sessionmaker()() as session:
@@ -87,11 +97,13 @@ def build_graph(checkpointer: BaseCheckpointSaver[Any]) -> Graph:
     graph.add_node("load_context", load_context)
     graph.add_node("supervisor", supervisor)
     graph.add_node("respond", respond)
+    graph.add_node("extract_memories", extract_memories)
     graph.add_edge(START, "load_context")
     graph.add_edge("load_context", "supervisor")
     graph.add_conditional_edges("supervisor", next_node, [*specialists, "respond"])
     for name, specialist in specialists.items():
         graph.add_node(name, specialist)
         graph.add_edge(name, "supervisor")
-    graph.add_edge("respond", END)
+    graph.add_edge("respond", "extract_memories")
+    graph.add_edge("extract_memories", END)
     return graph.compile(checkpointer=checkpointer)
