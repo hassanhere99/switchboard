@@ -13,6 +13,13 @@ dependencies = [
     "pgvector>=0.5.1",
     "alembic>=1.20.1",
     "openai>=3.65.0",
+    "langgraph>=1.2.25",
+    "langgraph-checkpoint-postgres>=3.2.1",
+    "langchain>=1.5.2",
+    "langchain-openai>=1.8.7",
+    "langchain-anthropic>=1.9.0",
+    "psycopg-pool>=3.3.3",
+    "sse-starlette>=3.7.1",
 ]
 
 [dependency-groups]
