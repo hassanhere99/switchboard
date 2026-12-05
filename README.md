@@ -34,5 +34,29 @@ Requires [uv](https://docs.astral.sh/uv/), Node 22 for the frontend, and a local
 | `make up` / `make down` / `make logs` | run the compose stack |
 | `make migrate` / `make seed` | apply migrations / load demo customers, orders and knowledge base (idempotent) |
 | `make test` | backend tests (pytest via uv) and frontend tests (Vitest) |
+| `make eval` / `make eval-live` | run the eval cases against the fake / real models (see below) |
 | `make lint` | ruff, ruff format check, mypy, ESLint and `tsc` for the frontend |
 | `make fmt`  | apply ruff fixes and formatting |
+
+## Evals
+
+`backend/evals/cases.yaml` holds 15 tickets for the seeded customers with the routes, tools, approvals and reply
+text each should produce. `make eval` runs them with the fake model, which has to pass all of them; CI does the same.
+`make eval-live` runs them against the real models (needs `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY` if configured;
+passes at 80% by default). Each case starts from a truncated and re-seeded database, `EVAL_DATABASE_URL`
+(default: the test database), so never point it at data you want to keep. Options: `--min-pass X`, `--only <case>`.
+A report with tokens, cost and latency per case is written to `backend/evals/report.json`.
+
+## Observability
+
+The worker logs one `run finished` line per run (status, `duration_ms`, tokens, cost), and every line logged while
+a run executes carries `run_id`, `ticket_id` and `attempt`. Set `LOG_JSON=true` for JSON output. The run panel in the
+console shows tokens, cost and duration.
+
+To trace runs in LangSmith, add this to `.env` (langchain reads it, no code change):
+
+```
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=<key>
+LANGSMITH_PROJECT=switchboard
+```

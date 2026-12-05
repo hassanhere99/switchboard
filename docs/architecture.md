@@ -46,7 +46,8 @@ backend/
     seed.py            # python -m switchboard.seed
   seed_data/           # customers.json, orders.json, kb/*.md
   tests/
-  evals/               # cases.yaml (phase 8)
+  src/switchboard/evals/  # case schema + matching, runner (python -m switchboard.evals)
+  evals/               # cases.yaml
 frontend/              # Vite + React + TS
 docker-compose.yml, .env.example, Makefile, .github/workflows/ci.yml
 docs/architecture.md
@@ -227,15 +228,34 @@ embedding and `source_run_id`. A run that already stored memories stores none on
 Extraction failures are logged and never fail the run. The insert holds a share lock on the customer row and checks `deleted_at`, so
 a deleted customer gets no memories, including when `delete_account` ran earlier in the same run.
 
-## Evals (phase 8)
+## Evals
 
-`backend/evals/cases.yaml`: ~15 cases `{name, customer_email, message, expect: {route, tools_called, approval_required, reply_contains, reply_not_contains}}`.
-`python -m switchboard.evals [--live]` runs the graph in-process on a freshly seeded DB, prints a table, writes `evals/report.json`,
-exits 1 if pass rate < `--min-pass` (default 1.0 for fake, 0.8 for live). CI runs fake mode. `make eval-live` uses real keys.
+`backend/evals/cases.yaml`: 15 cases, validated by the `Case` model in `evals/cases.py`:
+`{name, customer_email, message, earlier_messages, decision, expect: {routes, tools_called, approval_required, reply_contains, reply_not_contains}}`.
+Customers and orders are the seeded ones. `routes` and `tools_called` are subset matches, `reply_*` are case-insensitive substring checks, and a run that
+does not end `succeeded` always fails. `earlier_messages` are answered first, each as its own ticket, so memories reach the case's ticket.
+`decision` (`approve|reject`) is required exactly when `approval_required` is true: the runner decides the approval through the approvals route and the
+reply is checked after the resume.
+
+`python -m switchboard.evals [--live] [--min-pass X] [--only name]` migrates the database in `EVAL_DATABASE_URL` (default `TEST_DATABASE_URL`, then
+`switchboard_test`), and per case truncates every table and re-seeds. It refuses to run if that is the app's `DATABASE_URL`. Tickets are created with the API's route
+functions and runs are claimed and executed with the worker's `claim_run` and `process_run`, so evals exercise what production runs. It prints a table
+(pass, failures, tokens, cost, latency), writes `evals/report.json` (gitignored), and exits 1 if the pass rate is below `--min-pass` (default 1.0, 0.8 with `--live`).
+`--live` sets `LLM_PROVIDER=real` and exits early when a key for a configured model is missing. Fake mode must pass every case: when it does not, the
+fake responder is improved, never the expectation. CI runs fake mode after the tests. `make eval`, `make eval-live`.
+
+## Observability
+
+`process_run` binds `run_id`, `ticket_id` and `attempt` into structlog's contextvars for the whole pass, so every log line written while the graph runs, tools
+included, carries them. A run that finishes logs one `run finished` line with `status`, `owned`, `duration_ms` (processing time of that pass, not time
+spent waiting for an operator), and the run's total `input_tokens`, `output_tokens` and `cost_usd`. The run panel in the UI shows the same tokens and
+cost, plus the duration between `started_at` and `finished_at`, from `GET /runs/{id}` and the ticket's `latest_run`.
+
+Tracing with LangSmith is optional and needs no code: langchain reads `LANGSMITH_TRACING`, `LANGSMITH_API_KEY` and `LANGSMITH_PROJECT` from the environment.
 
 ## Config (env, see `.env.example`)
 
 `DATABASE_URL`, `LLM_PROVIDER` (fake|real), `SUPERVISOR_MODEL`, `SPECIALIST_MODEL`, `MEMORY_MODEL`, `LLM_FALLBACK_MODEL`,
 `LLM_TIMEOUT_S`, `LLM_MAX_RETRIES`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `EMBEDDINGS_PROVIDER`,
 `AUTO_REFUND_LIMIT_CENTS`, `MAX_HOPS`, `WORKER_CONCURRENCY`, `WORKER_POLL_INTERVAL`, `RUN_TIMEOUT_S`, `MAX_ATTEMPTS`, `SHUTDOWN_GRACE_S`,
-`API_KEYS`, `CORS_ORIGINS`, `LOG_LEVEL`, `LOG_JSON`.
+`API_KEYS`, `CORS_ORIGINS`, `LOG_LEVEL`, `LOG_JSON`. Evals only: `EVAL_DATABASE_URL`.
