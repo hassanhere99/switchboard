@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     worker_concurrency: int = 4
     worker_poll_interval: float = 1.0
     run_timeout_s: int = 300
+    reap_grace_s: int = 60
     max_attempts: int = 3
     shutdown_grace_s: int = 30
 

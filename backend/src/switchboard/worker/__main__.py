@@ -46,7 +46,7 @@ async def reaper_loop(stop: asyncio.Event) -> None:
         try:
             async with get_sessionmaker()() as session:
                 count = await reap_stale_runs(
-                    session, settings.run_timeout_s, settings.max_attempts
+                    session, settings.run_timeout_s, settings.reap_grace_s, settings.max_attempts
                 )
             if count:
                 log.warning("reaped stale runs", count=count)
