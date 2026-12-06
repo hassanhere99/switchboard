@@ -102,13 +102,13 @@ WHERE id = (SELECT id FROM runs WHERE status='queued'
 RETURNING *;
 ```
 - Idle → sleep `WORKER_POLL_INTERVAL` (default 1s). Concurrency: `WORKER_CONCURRENCY` asyncio tasks (default 4).
-- Reaper (every 30s): `running` with `locked_at < now() - RUN_TIMEOUT` → back to `queued` if `attempts < MAX_ATTEMPTS` (3) else `failed`.
+- Reaper (every 30s): `running` with `locked_at < now() - (RUN_TIMEOUT_S + REAP_GRACE_S)` → back to `queued` if `attempts < MAX_ATTEMPTS` (3) else `failed`.
 - Graph raised → `failed`, `error` set, ticket `failed`, event `run.failed`. Approvals still `pending` on a failed run (also when the reaper fails it) become `rejected` by `system` with reason "Run failed". A later message starts a fresh run; LangGraph drops the interrupted step and does not resume it.
 - Graph interrupted (checked on the graph state after every invocation) → run `awaiting_approval`, ticket `awaiting_approval`, `attempts` reset to 0. Fenced like finishing a run. If no approval of the run is pending any more by then (an operator was faster than the worker), the run goes straight back to `queued`.
 - Graph finished → run `succeeded`, ticket `resolved` (or `escalated` if the escalate tool ran).
 - Approval decision → in the same transaction, once the run has no pending approval left (the run row is locked to order concurrent decisions), the run goes back to `queued` and the ticket to `open`. A worker that claims it finds the interrupt in the checkpoint and resumes with `Command(resume={"approved", "reason"})` (a map of interrupt id → decision when the graph has several), emitting `run.resumed` instead of `run.started`. A claimed run whose interrupt still has an undecided approval is parked again without invoking the graph.
 - SIGTERM: stop claiming, finish in-flight runs (bounded by `SHUTDOWN_GRACE_S`), exit.
-- Each graph invocation is wrapped in `asyncio.wait_for(RUN_TIMEOUT_S)`; a timeout fails the run. Finishing a run is fenced on `status='running' AND locked_by=:worker`, so a run the reaper took back is not overwritten.
+- Each graph invocation is wrapped in `asyncio.wait_for(RUN_TIMEOUT_S)`; a timeout fails the run. Finishing a run is fenced on `status='running' AND locked_by=:worker`, so a run the reaper took back is not overwritten. `locked_at` is not refreshed after the claim, so the invariant is that a live run finishes (start event, input, graph, finish) within `RUN_TIMEOUT_S + REAP_GRACE_S` (default 60 s grace, covering everything but the graph); otherwise the reaper requeues it and a second worker runs it concurrently.
 - Graph input for a run = the customer messages with `messages.run_id = run.id` (the API creates the message together with its run). Their ids are used as LangGraph message ids, so a retried run does not duplicate them.
 - A reclaimed run looks at the thread's checkpoint first: if it belongs to this run and has pending nodes, the worker continues it (`ainvoke(None)`); if the graph already finished, it only closes the run. A fresh input is sent only when the checkpoint is from an earlier run.
 
@@ -277,5 +277,5 @@ Tracing with LangSmith is optional and needs no code: langchain reads `LANGSMITH
 
 `DATABASE_URL`, `LLM_PROVIDER` (fake|real), `SUPERVISOR_MODEL`, `SPECIALIST_MODEL`, `MEMORY_MODEL`, `LLM_FALLBACK_MODEL`,
 `LLM_TIMEOUT_S`, `LLM_MAX_RETRIES`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `EMBEDDINGS_PROVIDER`,
-`AUTO_REFUND_LIMIT_CENTS`, `MAX_HOPS`, `WORKER_CONCURRENCY`, `WORKER_POLL_INTERVAL`, `RUN_TIMEOUT_S`, `MAX_ATTEMPTS`, `SHUTDOWN_GRACE_S`,
+`AUTO_REFUND_LIMIT_CENTS`, `MAX_HOPS`, `WORKER_CONCURRENCY`, `WORKER_POLL_INTERVAL`, `RUN_TIMEOUT_S`, `REAP_GRACE_S`, `MAX_ATTEMPTS`, `SHUTDOWN_GRACE_S`,
 `API_KEYS`, `ALLOW_NO_AUTH`, `CORS_ORIGINS`, `LOG_LEVEL`, `LOG_JSON`. Evals only: `EVAL_DATABASE_URL`. Production compose only: `DOMAIN`, `POSTGRES_PASSWORD`.

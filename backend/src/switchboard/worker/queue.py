@@ -127,10 +127,18 @@ async def pause_run(
     return status
 
 
-async def reap_stale_runs(session: AsyncSession, run_timeout_s: int, max_attempts: int) -> int:
-    """Requeue runs whose worker stopped heartbeating, or fail them after too many attempts."""
+async def reap_stale_runs(
+    session: AsyncSession, run_timeout_s: int, reap_grace_s: int, max_attempts: int
+) -> int:
+    """Requeue runs locked for longer than any live worker can hold them, or fail them after too
+    many attempts.
+
+    `locked_at` is never refreshed after the claim, so a live run is only safe from the reaper
+    while it finishes within `run_timeout_s + reap_grace_s` of the claim. The graph is capped at
+    `run_timeout_s`; the grace covers the work around it (start event, input, finish).
+    """
     stale = (Run.status == "running") & (
-        Run.locked_at < func.now() - timedelta(seconds=run_timeout_s)
+        Run.locked_at < func.now() - timedelta(seconds=run_timeout_s + reap_grace_s)
     )
     failed = (
         await session.execute(

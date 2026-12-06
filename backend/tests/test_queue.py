@@ -69,7 +69,7 @@ async def test_reaper_requeues_stale_runs_and_fails_exhausted_ones(session: Asyn
         )
     await session.commit()
 
-    assert await reap_stale_runs(session, run_timeout_s=300, max_attempts=3) == 2
+    assert await reap_stale_runs(session, 300, 60, max_attempts=3) == 2
 
     statuses = dict((await session.execute(select(Run.id, Run.status))).all())
     assert statuses == {retry.id: "queued", exhausted.id: "failed", fresh.id: "running"}
@@ -77,6 +77,30 @@ async def test_reaper_requeues_stale_runs_and_fails_exhausted_ones(session: Asyn
     assert (await session.get_one(Ticket, exhausted.ticket_id)).status == "failed"
     events = (await session.scalars(select(RunEvent))).all()
     assert [(e.run_id, e.type) for e in events] == [(exhausted.id, "run.failed")]
+
+
+async def test_reaper_leaves_runs_alone_until_timeout_plus_grace(session: AsyncSession) -> None:
+    within_timeout, within_grace, beyond_grace = [
+        await make_run(session, "running") for _ in range(3)
+    ]
+    for run, age_s in ((within_timeout, 301), (within_grace, 359), (beyond_grace, 361)):
+        await session.execute(
+            update(Run)
+            .where(Run.id == run.id)
+            .values(
+                attempts=1, locked_at=datetime.now(UTC) - timedelta(seconds=age_s), locked_by="w"
+            )
+        )
+    await session.commit()
+
+    assert await reap_stale_runs(session, 300, 60, max_attempts=3) == 1
+
+    statuses = dict((await session.execute(select(Run.id, Run.status))).all())
+    assert statuses == {
+        within_timeout.id: "running",
+        within_grace.id: "running",
+        beyond_grace.id: "queued",
+    }
 
 
 async def test_finish_run_is_fenced_by_owner_and_accumulates_usage(session: AsyncSession) -> None:
